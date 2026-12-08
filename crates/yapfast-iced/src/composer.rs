@@ -1,11 +1,12 @@
 //! The composer under the timeline: the message request's answer in its
 //! place, the reply's bar over it (with whether the reply mentions its
 //! author), the field (`field::Field`) between the + and the emoji button,
-//! suggestions over it (`suggest.rs`), and the hint under it. The draft is
-//! the core's, per channel (`Action::SetDraft`), which tells the room this
-//! account is typing; the field follows it when the core changes it, as
-//! when a sent message empties it. A message of one's own is edited in its
-//! row (`edit.rs`), in a field of its own beside the draft.
+//! suggestions over it (`suggest.rs`), and the strip over it all
+//! (`typing.rs`). The draft is the core's, per channel
+//! (`Action::SetDraft`), which tells the room this account is typing; the
+//! field follows it when the core changes it, as when a sent message
+//! empties it. A message of one's own is edited in its row (`edit.rs`), in
+//! a field of its own beside the draft.
 
 use iced::{
     Alignment, Element, Length, Padding, Task, keyboard,
@@ -14,18 +15,20 @@ use iced::{
 use yapfast_core::{
     application::{Action, Compose},
     network::Network,
+    themes::package::art::{KeySlot, MAX_KEY_TRAVEL},
 };
 
 use crate::{
     app::{App, Message, NOBODY},
     controls::{self, lit_style},
     field::{self, Field, MenuEdit},
-    fonts::BOLD,
+    fonts::{BOLD, MEDIUM},
     menus::{Menu, MenuAct, MenuRow},
     picker::{Tab, Target},
     pictures::Icon,
     popover::{Popover, Side},
     style::{corners, faded, rounded},
+    themes::ComposerKey,
 };
 
 /// The composer's field and the inline edit's, for the app's focus tasks.
@@ -39,8 +42,8 @@ pub const HEIGHT: f32 = 58.0;
 pub const PAD: f32 = 17.0;
 pub const GUTTER: f32 = 8.0;
 pub const BUTTON_INSET: f32 = 13.0;
-/// The hint's line under the composer.
-const HINT: f32 = 22.0;
+/// The room inside the box before its first button.
+pub const INSET: f32 = 10.0;
 
 /// Which field is written in: the room's draft, or a message's edit.
 /// The composer, the edit in its row and the suggestions over them.
@@ -50,6 +53,7 @@ pub struct Composer {
     pub draft: crate::field::Draft,
     /// The draft the core last had, to tell its own changes from ours.
     pub draft_known: String,
+    preview: Option<Preview>,
     /// Whether the composer's field has the keys, which its outline shows.
     pub focused: bool,
     /// The message being edited in its row (the core's `edit`), and the
@@ -85,6 +89,7 @@ pub enum Event {
     Suggestion(usize),
     CancelReply,
     TogglePing,
+    TogglePreview(Writing),
     /// The message request's Accept (true) or Ignore.
     Answer(bool),
     /// The +.
@@ -107,6 +112,10 @@ pub enum Event {
     CommandFileChosen(usize, String),
     /// The commands' list scrolled to this far down.
     CommandsScrolled(f32),
+    /// Voice message recording controls in the composer.
+    StartVoiceRecording,
+    CancelVoiceRecording,
+    SendVoiceRecording,
 }
 
 /// What the composer shows for the open room, from the core's state.
@@ -115,8 +124,8 @@ pub struct Look {
     /// Discord's one bar in place of the composer, where this account may
     /// not write.
     pub locked: bool,
-    /// The line under it: why it can't send, or nothing; with Matrix,
-    /// whether the room is end-to-end encrypted, under a lock if it is.
+    /// The line on the strip over it: why it can't send, or nothing; in
+    /// an end-to-end encrypted Matrix room, under a lock.
     pub hint: String,
     pub encrypted: bool,
     /// A message request's title, answered in place of the composer.
@@ -126,39 +135,42 @@ pub struct Look {
     pub plus: bool,
 }
 
-/// A reply's bar over a composer: "Replying to" its author and its first
-/// line, and whether it mentions them.
-pub fn reply_label(compose: Option<&Compose>) -> Option<(String, bool)> {
+/// What the reply bar over a composer shows: whom it replies to, the first
+/// line's text and custom emoji, and whether it mentions them.
+pub struct ReplyBar<'a> {
+    pub author: &'a str,
+    pub body: &'a str,
+    pub emoji: &'a [yapfast_core::chat::CustomEmoji],
+    pub ping: bool,
+}
+
+/// A reply's bar over a composer: its author, first line, custom emoji, and
+/// whether it mentions them.
+pub fn reply_bar_info(compose: Option<&Compose>) -> Option<ReplyBar<'_>> {
     let Compose::Reply {
-        author, body, ping, ..
+        author,
+        body,
+        emoji,
+        ping,
+        ..
     } = compose?;
-    Some((
-        format!(
-            "Replying to {author}: {}",
-            body.lines().next().unwrap_or_default()
-        ),
-        *ping,
-    ))
+    Some(ReplyBar {
+        author,
+        body: body.lines().next().unwrap_or_default(),
+        emoji,
+        ping: *ping,
+    })
 }
 
 /// The composer box's top in the window, where what opens over it sits.
 /// The top of the composer's buttons, which stay on its last line:
 /// the expression picker opens 8 px over them.
 pub fn composer_buttons_top(app: &App) -> f32 {
-    app.window.height - composer_foot(app) - BUTTON_INSET - 32.0
-}
-
-/// The room under the composer's box: its hint, or the gutter.
-fn composer_foot(app: &App) -> f32 {
-    if composer_look(app.ctx()).hint.is_empty() {
-        GUTTER
-    } else {
-        HINT
-    }
+    app.window.height - GUTTER - BUTTON_INSET - 32.0
 }
 
 pub fn composer_top(app: &App) -> f32 {
-    let foot = composer_foot(app);
+    let foot = GUTTER;
     let tray = if app.client.state().staged().is_empty() {
         0.0
     } else {
@@ -198,6 +210,12 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 .dispatch(Action::ToggleReplyPing { aside: false });
             Task::batch([app.sync(), refocus(app)])
         }
+        Event::TogglePreview(which) => {
+            if !close_preview(&mut app.composer, which) {
+                app.composer.preview = draft_preview(app, which, Vec::new());
+            }
+            operation::focus(crate::thread::field_id(which))
+        }
         Event::Answer(accept) => {
             app.client.dispatch(Action::AnswerRequest(accept));
             Task::batch([app.sync(), refocus(app)])
@@ -222,6 +240,18 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             app.sync()
         }
         Event::Uploads(event) => crate::uploads::update(app, event),
+        Event::StartVoiceRecording => {
+            app.client.dispatch(Action::StartVoiceRecording);
+            app.sync()
+        }
+        Event::CancelVoiceRecording => {
+            app.client.dispatch(Action::CancelVoiceRecording);
+            Task::batch([app.sync(), refocus(app)])
+        }
+        Event::SendVoiceRecording => {
+            app.client.dispatch(Action::SendVoiceRecording);
+            Task::batch([app.sync(), refocus(app)])
+        }
         Event::CommandOption(index) => {
             Task::batch([crate::commands::focus_option(app, index), refocus(app)])
         }
@@ -252,7 +282,7 @@ pub fn refocus(app: &App) -> Task<Message> {
     }
     // The picture viewer and a video full screen keep them from the
     // fields under them.
-    if app.client.state().viewer.is_some() || app.playback.clip_full {
+    if app.viewer.is_open(app.client.state()) || app.playback.clip_full {
         return operation::focus(crate::app::NOBODY);
     }
     // A popover's field, while it's open.
@@ -277,25 +307,30 @@ pub fn refocus(app: &App) -> Task<Message> {
 /// A key nothing took: one that writes goes on the end of the composer
 /// written in last (the thread beside's or the channel's), which takes the
 /// keys, as Discord's window sends typing anywhere to its composer; Tab
-/// only gives it the keys. Not under a card or a popup, nor push to talk's
-/// own key in a call; stepping through the messages, only letters and
-/// digits leave them.
+/// only gives it the keys. Ctrl+V pastes there as the composer's own does,
+/// at its caret, as Discord's window hands a paste with no field focused
+/// to its composer (`GLOBAL_CLIPBOARD_PASTE`). Not under a card or a
+/// popup, nor push to talk's own key in a call; stepping through the
+/// messages, only letters, digits and Ctrl+V leave them.
 pub fn type_anywhere(
     app: &mut App,
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
+    typed: Option<field::Typed>,
 ) -> Task<Message> {
-    let typed = field::Typed::of(key, modifiers);
     let tab = *key == keyboard::Key::Named(keyboard::key::Named::Tab)
         && !modifiers.command()
         && !modifiers.alt();
-    if (typed.is_none() && !tab) || composer_covered(app) {
+    // The key as the layout has it unmodified, so Shift or Caps Lock too.
+    let pastes =
+        modifiers.command() && !modifiers.alt() && key.as_ref() == keyboard::Key::Character("v");
+    if (typed.is_none() && !tab && !pastes) || composer_covered(app) {
         return Task::none();
     }
     if app.keyed.is_some() {
         let letters = matches!(&typed, Some(field::Typed::Text(text))
             if text.chars().all(char::is_alphanumeric));
-        if !letters {
+        if !letters && !pastes {
             return Task::none();
         }
         crate::timeline::keys::leave_messages(app);
@@ -320,6 +355,9 @@ pub fn type_anywhere(
         }
         (Writing::Draft, COMPOSER)
     };
+    if pastes {
+        return Task::batch([paste(app, which), operation::focus(field)]);
+    }
     if let Some(typed) = typed {
         let draft = writing(app.ctx(), which);
         draft.type_at_end(&typed);
@@ -345,7 +383,7 @@ fn composer_covered(app: &App) -> bool {
         || app.inbox.is_some()
         || state.select_menu.is_some()
         || state.forwarding.is_some()
-        || state.viewer.is_some()
+        || app.viewer.is_open(state)
 }
 
 /// The thread beside the channel's composer was written in last, and
@@ -488,31 +526,57 @@ fn field_event(app: &mut App, which: Writing, event: field::Event) -> Task<Messa
     }
 }
 
-/// Ctrl+V and the menu's Paste: in the composer, files copied in a file
-/// manager or a picture go with the message, and otherwise the text is
-/// pasted; the edit's field takes text alone. The clipboard is read for
-/// files even with the message full, so the core says why they can't go;
-/// where files never go (the preview, a channel not to write in), it's
-/// the text that is pasted.
+/// Ctrl+V and the menu's Paste: in the channel's composer, the thread
+/// beside's, a new forum post's message and the New Thread form's, files
+/// copied in a file manager or a picture go with the message, and
+/// otherwise the text is pasted; the edit's field takes text alone. The
+/// clipboard is read for files even with the message full, so the core
+/// says why they can't go; where files never go (the preview, a channel
+/// not to write in), it's the text that is pasted.
 fn paste(app: &App, which: Writing) -> Task<Message> {
-    use crate::uploads::Event as Uploads;
     let state = app.client.state();
     let full =
         |staged: &[yapfast_core::chat::Staged]| staged.len() >= yapfast_core::chat::MAX_FILES;
     let files_go = match which {
-        Writing::Draft => state.can_attach() || full(state.staged()),
-        Writing::Aside => state.aside_can_attach() || full(state.aside_staged()),
-        _ => false,
+        // A forum's files go with its post, as dropped ones do.
+        Writing::Draft | Writing::NewPost => {
+            state.can_attach()
+                || state.can_write()
+                    && !state.preview
+                    && state.selected_room().is_some_and(|room| room.can_attach)
+                    && full(state.staged())
+        }
+        Writing::Aside => {
+            state.aside_can_attach()
+                || state
+                    .aside
+                    .as_ref()
+                    .is_some_and(|aside| state.can_write_in(&aside.room))
+                    && !state.preview
+                    && state.aside_room().is_some_and(|room| room.can_attach)
+                    && full(state.aside_staged())
+        }
+        Writing::NewThread => {
+            state.can_attach_first()
+                || state.new_thread().is_some_and(|form| {
+                    !form.starting
+                        && !state.preview
+                        && state
+                            .rooms
+                            .iter()
+                            .any(|room| room.id == form.room && room.can_attach)
+                        && full(&form.files)
+                })
+        }
+        Writing::Edit => false,
     };
     if files_go && let Some(read) = crate::desktop::desktop().paste_reader() {
         return Task::perform(
             async move { tokio::task::spawn_blocking(read).await.ok().flatten() },
             move |files| {
-                Message::Write(Event::Uploads(if which == Writing::Aside {
-                    Uploads::ClipboardAside(files)
-                } else {
-                    Uploads::Clipboard(files)
-                }))
+                Message::Write(Event::Uploads(crate::uploads::Event::Clipboard(
+                    which, files,
+                )))
             },
         );
     }
@@ -520,18 +584,23 @@ fn paste(app: &App, which: Writing) -> Task<Message> {
 }
 
 /// The + opens Discord's menu where threads or polls can start, and the
-/// file dialog elsewhere.
+/// file dialog elsewhere. Without Attach Files the menu leaves Upload a
+/// File out, as Discord's client does.
 fn plus(app: &mut App) -> Task<Message> {
     let look = composer_look(app.ctx());
     if !look.plus {
         return crate::uploads::attach(app);
     }
-    let mut rows = vec![MenuRow {
-        disabled: !look.attach,
-        subtitle: None,
-        check: crate::controls::Check::None,
-        ..MenuRow::new(MenuAct::Upload, "Upload a File", Icon::File)
-    }];
+    let mut rows = Vec::new();
+    let state = app.client.state();
+    if state.selected_room().is_some_and(|room| room.can_attach) {
+        rows.push(MenuRow {
+            disabled: !look.attach,
+            subtitle: None,
+            check: crate::controls::Check::None,
+            ..MenuRow::new(MenuAct::Upload, "Upload a File", Icon::File)
+        });
+    }
     if app.client.app.can_start_threads() {
         rows.push(MenuRow {
             disabled: false,
@@ -549,7 +618,9 @@ fn plus(app: &mut App) -> Task<Message> {
         });
     }
     let at = iced::Point::new(
-        crate::conversation::chat_left(app) + GUTTER + 10.0,
+        crate::conversation::chat_left(app)
+            + app.theme.spacing().chat_padding.unwrap_or(GUTTER)
+            + INSET,
         composer_top(app) - 8.0,
     );
     app.win.menu = Some(Menu::new(at, rows).anchor(crate::widgets::Anchor::Bottom));
@@ -572,9 +643,15 @@ fn send(app: &mut App) -> Task<Message> {
     }
     // Sending goes to the newest message, as Discord does, so the sent
     // one shows; from a window of older messages, once the newest have
-    // replaced it.
+    // replaced it. A message the slowmode's wait holds back isn't sent,
+    // so nothing moves.
     let mut to_end = Task::none();
-    if app.client.state().can_send() {
+    let state = app.client.state();
+    let held = state
+        .selected
+        .as_ref()
+        .is_some_and(|room| state.slowmode_wait(room, yapfast_core::clock::now_ms()) > 0);
+    if state.can_send() && !held {
         if app.client.state().detached {
             app.timeline.latest_due = true;
         } else {
@@ -582,6 +659,12 @@ fn send(app: &mut App) -> Task<Message> {
         }
     }
     app.client.dispatch(Action::Send);
+    app.cue(yapfast_core::themes::media::SoundSlot::Send);
+    app.themes.particle_event(
+        &app.theme.id,
+        yapfast_core::themes::package::art::Trigger::MessageSent,
+        None,
+    );
     app.composer.suggest.clear(&mut app.client);
     Task::batch([to_end, app.sync()])
 }
@@ -620,6 +703,128 @@ pub fn edited(app: &mut App, which: Writing, text: String, caret: usize) {
     crate::suggest::caret_moved(app, which, &kept, caret);
 }
 
+struct Preview {
+    which: Writing,
+    body: crate::markdown::Body,
+    revealed: Vec<usize>,
+}
+
+pub(crate) const PREVIEW_ITEM: &str = "";
+
+fn draft_preview(app: &App, which: Writing, revealed: Vec<usize>) -> Option<Preview> {
+    let ctx = app.ctx();
+    if which == Writing::Draft && ctx.state.command_draft().is_some() {
+        return None;
+    }
+    let draft = writing(ctx, which).text();
+    if draft.trim().is_empty() {
+        return None;
+    }
+    // Laid out as the timeline lays out a sent message, by Discord's rules.
+    let mut body = crate::markdown::parse(
+        &draft,
+        &[],
+        crate::theme::rgb(app.theme.mention),
+        PREVIEW_ITEM,
+        |index| revealed.contains(&index),
+    );
+    crate::markdown::link_emoji(&mut body, &[], crate::picker::drawn);
+    Some(Preview {
+        which,
+        body,
+        revealed,
+    })
+}
+
+impl Composer {
+    fn preview_for(&self, which: Writing) -> Option<&Preview> {
+        self.preview
+            .as_ref()
+            .filter(|preview| preview.which == which)
+    }
+}
+
+pub(crate) fn close_preview(composer: &mut Composer, which: Writing) -> bool {
+    if composer.preview_for(which).is_some() {
+        composer.preview = None;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn update_preview(app: &mut App, which: Writing) {
+    if app.composer.preview_for(which).is_some() {
+        app.composer.preview = draft_preview(app, which, Vec::new());
+    }
+}
+
+pub(crate) fn reveal_preview(app: &mut App, index: usize) {
+    if let Some(mut preview) = app.composer.preview.take() {
+        if preview.revealed.contains(&index) {
+            app.composer.preview = Some(preview);
+            return;
+        }
+        preview.revealed.push(index);
+        app.composer.preview = draft_preview(app, preview.which, preview.revealed);
+    }
+}
+
+pub(crate) fn preview_button(
+    ctx: crate::ctx::Ctx<'_>,
+    which: Writing,
+    enabled: bool,
+) -> Element<'static, Message> {
+    let theme = ctx.look.theme;
+    let shown = ctx.composer.preview_for(which).is_some();
+    composer_button(
+        ctx,
+        if shown { Icon::EyeOff } else { Icon::Eye },
+        if shown {
+            "Hide preview"
+        } else {
+            "Preview formatting"
+        },
+        22,
+        if shown { theme.text } else { theme.secondary },
+        (enabled && !writing(ctx, which).is_empty())
+            .then_some(Message::Write(Event::TogglePreview(which))),
+    )
+}
+
+pub(crate) fn preview_view(ctx: crate::ctx::Ctx<'_>, which: Writing) -> Element<'_, Message> {
+    let Some(preview) = ctx.composer.preview_for(which) else {
+        return Space::new().into();
+    };
+    let theme = ctx.look.theme;
+    let body = ctx.body_view(
+        &preview.body,
+        usize::MAX,
+        crate::markdown::FIRST_PART,
+        crate::markdown::Look {
+            size: crate::message::text_size(ctx),
+            line_height: crate::message::line_height(ctx),
+            ink: theme.text,
+        },
+    );
+    let content = container(
+        crate::widgets::scroll_view(container(body).padding([4, 10]))
+            .style(crate::style::scrollbar(theme)),
+    )
+    .max_height((ctx.look.window.height * 0.25).min(200.0));
+    let panel = container(
+        column![
+            container(text("Preview").size(12).font(BOLD).color(theme.secondary))
+                .padding(Padding::ZERO.left(10)),
+            content,
+        ]
+        .spacing(4),
+    )
+    .width(Length::Fill)
+    .padding([8, 0])
+    .style(move |_| crate::style::outlined(theme.sunken, theme.outline_field, 6.0));
+    container(panel).padding([8, 10]).width(Length::Fill).into()
+}
+
 /// The core's draft or edit takes a field's text.
 fn keep_text(app: &mut App, which: Writing, text: String) {
     match which {
@@ -647,6 +852,7 @@ fn keep_text(app: &mut App, which: Writing, text: String) {
         }
         Writing::NewPost => crate::forum::forum_body(app, text),
     }
+    update_preview(app, which);
 }
 
 /// Puts `text` in a field with the caret at `caret`, and in the core's
@@ -696,7 +902,7 @@ pub fn composer_look(ctx: crate::ctx::Ctx<'_>) -> Look {
         .map(|until| {
             format!(
                 "You're timed out in this server until {}.",
-                crate::place_menus::until(until / 1000, ctx.layout.prefs.twelve_hour_clock)
+                crate::place_menus::until(until / 1000, ctx.layout.prefs.twelve_hour())
             )
         });
     let request = room.filter(|room| room.request).map(|room| {
@@ -710,37 +916,27 @@ pub fn composer_look(ctx: crate::ctx::Ctx<'_>) -> Look {
         && !state.preview
         && discord
         && room.is_some_and(|room| !room.request && (room.read_only || room.locked));
-    // Without Matrix everything is Discord, so the lines on encryption
-    // say nothing new; what stops sending still shows.
-    let discord_only = !cfg!(feature = "matrix");
+    // Why this account can't send, or nothing. The Matrix device's
+    // verification and a room's encryption say nothing of a Discord
+    // channel.
     let hint = if room.is_none() {
         "Choose a DM or server channel to write a message."
-    } else if state.preview {
+    } else if state.preview || request.is_some() || locked {
         ""
-    } else if request.is_some() {
-        if discord_only {
-            ""
-        } else {
-            "Discord · not end-to-end encrypted."
-        }
     } else if let Some(timed_out) = &timed_out {
-        timed_out
-    } else if locked {
-        ""
+        timed_out.as_str()
     } else if discord && !state.discord_online {
         "Discord is disconnected. Yapfast is reconnecting."
-    } else if discord_only {
-        ""
     } else if discord {
-        "Discord · not end-to-end encrypted. Enter to send, Shift+Enter for a new line."
+        ""
     } else if !state.trusted {
         "Sending is locked until this device is verified."
-    } else if room.is_some_and(|room| room.encrypted) {
-        "End-to-end encrypted. Enter to send, Shift+Enter for a new line."
-    } else {
+    } else if room.is_some_and(|room| !room.encrypted) {
         "Unencrypted room. Reading only in this build."
-    }
-    .to_owned();
+    } else {
+        ""
+    };
+    let hint = hint.to_owned();
     Look {
         enabled,
         locked,
@@ -782,14 +978,43 @@ pub fn composer_button(
     .into()
 }
 
-pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
+/// The composer in two: the typing strip, and the rest under it (the
+/// bars, the box and the foot), each in the composer's gutters. A theme's
+/// composer ground lies under the rest alone, so the strip, as Discord's,
+/// has no ground of its own.
+pub fn parts<'a>(ctx: crate::ctx::Ctx<'a>) -> (Element<'a, Message>, Element<'a, Message>) {
     let look = composer_look(ctx);
+    // The strip over it all, as Discord's: who else is typing, or why
+    // this account can't send, and the slowmode's note.
+    let hint = (!look.hint.is_empty()).then(|| {
+        let ink = ctx.look.theme.secondary;
+        let mut line = row![].spacing(6).align_y(Alignment::Center);
+        if look.encrypted {
+            line = line.push(ctx.look.glyph(Icon::Lock, 12, ink));
+        }
+        line = line.push(
+            text(look.hint.clone())
+                .size(crate::typing::SIZE)
+                .font(MEDIUM)
+                .color(ink)
+                .wrapping(text::Wrapping::None),
+        );
+        container(line)
+            .padding(Padding::ZERO.left(crate::typing::EDGE))
+            .width(Length::Fill)
+            .clip(true)
+            .into()
+    });
+    let gutter = ctx.look.theme.spacing().chat_padding.unwrap_or(GUTTER);
+    let strip = container(crate::typing::strip(ctx, hint))
+        .padding(Padding::ZERO.left(gutter).right(gutter))
+        .into();
     let mut compose = column![];
     if let Some(title) = &look.request {
         compose = compose.push(request_bar(ctx, title));
     } else {
-        if let Some((label, ping)) = reply_label(ctx.state.compose()) {
-            compose = compose.push(reply_bar(ctx, label, ping));
+        if let Some(reply) = reply_bar_info(ctx.state.compose()) {
+            compose = compose.push(reply_bar(ctx, reply));
         }
         compose = compose.push(if look.locked {
             locked_bar(ctx)
@@ -797,24 +1022,151 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
             composer_box(ctx, &look)
         });
     }
-    let foot: Element<'a, Message> = if look.hint.is_empty() {
-        Space::new().height(GUTTER).into()
-    } else {
-        let muted = ctx.look.theme.muted;
-        let mut line = row![].spacing(6).align_y(Alignment::Center);
-        if look.encrypted {
-            line = line.push(ctx.look.glyph(Icon::Lock, 12, muted));
-        }
-        line = line.push(text(look.hint).size(13).color(muted));
-        container(line)
-            .height(HINT)
-            .padding(Padding::ZERO.left(4))
-            .align_y(Alignment::Center)
-            .into()
+    let rest = container(compose.push(Space::new().height(gutter)))
+        .padding(Padding::ZERO.left(gutter).right(gutter))
+        .into();
+    (strip, rest)
+}
+
+/// [`composer_button`] on a theme's key for `slot` (Bubblegum's candy
+/// keys), when the theme draws one: the key lies under the glyph, rises a
+/// pixel under the pointer and goes down while pressed, its pressed
+/// picture shown and the glyph moved down its travel. Without a key it's
+/// the plain button.
+fn keyed_button(
+    ctx: crate::ctx::Ctx<'_>,
+    slot: KeySlot,
+    icon: Icon,
+    label: &'static str,
+    glyph: u32,
+    tint: iced::Color,
+    message: Option<Message>,
+) -> Element<'static, Message> {
+    let Some(key) = ctx.themes.composer_key(&ctx.look.theme.id, slot).cloned() else {
+        return composer_button(ctx, icon, label, glyph, tint, message);
     };
-    container(compose.push(foot))
-        .padding(Padding::ZERO.left(GUTTER).right(GUTTER))
-        .into()
+    let tint = if message.is_some() {
+        tint
+    } else {
+        faded(tint, 0.45)
+    };
+    let face = ctx.look.glyph(icon, glyph, tint).boxed(32);
+    // The key is the button's face: no hover wash over the candy.
+    let face = button(face)
+        .padding(0)
+        .width(32)
+        .height(32)
+        .on_press_maybe(message)
+        .style(|_, _| button::Style::default());
+    let hover = if ctx.look.theme.motion().hover == yapfast_iced_kit::theme::Hover::None {
+        0.0
+    } else {
+        -1.0
+    };
+    let face = crate::widgets::Wrap::new(face, KeyCap { key, hover });
+    tooltip(
+        face,
+        controls::tip(ctx.look.theme, label),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .into()
+}
+
+/// Draws a [`ComposerKey`] under a button and moves both with the pointer.
+struct KeyCap {
+    key: ComposerKey,
+    /// Logical pixels the key and glyph move under the pointer (up is
+    /// negative).
+    hover: f32,
+}
+
+#[derive(Default)]
+struct KeyState {
+    pointed: bool,
+    pressed: bool,
+}
+
+impl crate::widgets::Hooks<Message> for KeyCap {
+    type State = KeyState;
+
+    fn draw_viewport(&self, child: iced::Rectangle, viewport: iced::Rectangle) -> iced::Rectangle {
+        // The key, centred on the button and as big as it's drawn, and
+        // the few pixels it and the glyph move either way.
+        let size = self.key.size;
+        let over = ((size.width.max(size.height) - child.width.min(child.height)) / 2.0).max(0.0);
+        child
+            .expand(over + MAX_KEY_TRAVEL + 2.0)
+            .intersection(&viewport)
+            .unwrap_or(viewport)
+    }
+
+    fn update(
+        &mut self,
+        state: &mut KeyState,
+        event: &iced::Event,
+        at: crate::widgets::At,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        child: &mut crate::widgets::Inner<'_, '_, Message>,
+    ) {
+        child.update(shell);
+        let iced::Event::Mouse(event) = event else {
+            return;
+        };
+        let pointed = at.cursor.is_over(at.child);
+        let pressed = match event {
+            iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left) => pointed,
+            iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)
+            | iced::mouse::Event::CursorLeft => false,
+            _ => state.pressed && pointed,
+        };
+        if (pointed, pressed) != (state.pointed, state.pressed) {
+            state.pointed = pointed;
+            state.pressed = pressed;
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &KeyState,
+        renderer: &mut crate::widgets::Renderer,
+        at: crate::widgets::At,
+        child: &mut dyn FnMut(&mut crate::widgets::Renderer),
+    ) {
+        use iced::advanced::{Renderer as _, image::Renderer as _};
+        let lifted = if state.pointed { self.hover } else { 0.0 };
+        let (picture, key_offset, glyph_offset) = match (&self.key.down, state.pressed) {
+            (Some(down), true) => (down, 0.0, self.key.travel),
+            (None, true) => (&self.key.up, self.key.travel, self.key.travel),
+            (_, false) => (&self.key.up, lifted, lifted),
+        };
+        let centre = at.child.center();
+        let size = self.key.size;
+        renderer.draw_image(
+            iced::advanced::image::Image {
+                handle: picture.clone(),
+                filter_method: iced::advanced::image::FilterMethod::Linear,
+                rotation: iced::Radians(0.0),
+                border_radius: Default::default(),
+                opacity: 1.0,
+                snap: false,
+            },
+            iced::Rectangle::new(
+                iced::Point::new(
+                    centre.x - size.width / 2.0,
+                    centre.y - size.height / 2.0 + key_offset,
+                ),
+                size,
+            ),
+            at.viewport,
+        );
+        if glyph_offset == 0.0 {
+            child(renderer);
+        } else {
+            renderer.with_transformation(iced::Transformation::translate(0.0, glyph_offset), child);
+        }
+    }
 }
 
 /// The box with the field and its buttons, and the suggestions over it.
@@ -834,6 +1186,16 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
             _ => format!("Message {name}"),
         }
     };
+    let placeholder = if replying {
+        placeholder
+    } else {
+        ctx.themes.label(
+            &theme.id,
+            yapfast_core::themes::chrome::Label::Composer,
+            placeholder,
+            &[("channel", name.as_str())],
+        )
+    };
     let commanding = ctx.state.command_draft().is_some();
     let placeholder = crate::commands::command_placeholder(ctx).unwrap_or(placeholder);
     let field = Field::new(
@@ -844,8 +1206,8 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
         field::Colors {
             ground: iced::Color::TRANSPARENT,
             text: theme.text,
-            placeholder: theme.placeholder,
-            selection: theme.selection,
+            placeholder: theme.token_colour("placeholder", theme.placeholder),
+            selection: theme.token_colour("selection", theme.selection),
         },
     )
     .padding(Padding {
@@ -856,6 +1218,8 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
         left: 6.0,
     })
     .enabled(look.enabled)
+    .message_height(ctx.look.window.height, crate::style::scrollbar(theme))
+    .font(theme.font("body", crate::fonts::REGULAR))
     .pastes()
     .tabs(commanding)
     .suggesting(crate::suggest::suggesting(ctx, Writing::Draft));
@@ -876,8 +1240,9 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
             theme.secondary
         }
     };
-    let plus = composer_button(
+    let plus = keyed_button(
         ctx,
+        KeySlot::Plus,
         Icon::Add,
         if look.plus {
             "More options"
@@ -896,61 +1261,220 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
     // picker, in a Discord room.
     let mut buttons = row![].spacing(6).align_y(Alignment::End);
     let state = ctx.state;
-    if state.can_pick_gifs() {
-        buttons = buttons.push(lift(composer_button(
+    // A theme can draw a key under each button (Bubblegum's candy keys);
+    // the preview, which has no GIFs or stickers, still shows a button
+    // with a key of its own, greyed, so no key is left without its glyph.
+    let keyed = |slot: KeySlot| state.preview && ctx.themes.composer_key(&theme.id, slot).is_some();
+    if state.can_pick_gifs() || keyed(KeySlot::Gif) {
+        buttons = buttons.push(lift(keyed_button(
             ctx,
+            KeySlot::Gif,
             Icon::Gif,
             "Open GIF picker",
             22,
             tint(Tab::Gifs),
-            opens(Tab::Gifs),
+            opens(Tab::Gifs).filter(|_| state.can_pick_gifs()),
         )));
     }
-    if state.can_pick_stickers() {
-        buttons = buttons.push(lift(composer_button(
+    if state.can_pick_stickers() || keyed(KeySlot::Sticker) {
+        buttons = buttons.push(lift(keyed_button(
             ctx,
+            KeySlot::Sticker,
             Icon::Sticker,
             "Open sticker picker",
             22,
             tint(Tab::Stickers),
-            opens(Tab::Stickers),
+            opens(Tab::Stickers).filter(|_| state.can_pick_stickers()),
         )));
     }
-    let emoji = buttons.push(lift(composer_button(
+    if !commanding {
+        buttons = buttons.push(lift(preview_button(ctx, Writing::Draft, look.enabled)));
+    }
+    let mut buttons = buttons.push(lift(keyed_button(
         ctx,
+        KeySlot::Emoji,
         Icon::Smile,
         "Add an emoji",
         22,
         tint(Tab::Emoji),
         opens(Tab::Emoji),
     )));
-    let line = row![lift(plus), field, emoji]
-        .spacing(6)
-        .align_y(Alignment::End)
-        .padding(Padding::ZERO.left(10).right(8));
+    let can_voice = look.enabled && ctx.app.can_record_voice_messages();
+    if can_voice {
+        buttons = buttons.push(lift(
+            ctx.look
+                .icon_button(
+                    Icon::Mic,
+                    "Record voice message",
+                    Some(Message::Write(Event::StartVoiceRecording)),
+                )
+                .size(32.0, 22)
+                .into(),
+        ));
+    }
+    let recording = state
+        .voice_recording
+        .as_ref()
+        .filter(|rec| state.selected.as_deref() == Some(rec.room.as_str()));
+    // A theme's prompt before the words, such as `$`.
+    let prompt = ctx
+        .themes
+        .chrome(&theme.id)
+        .and_then(|chrome| chrome.prompt.as_deref())
+        .filter(|prompt| !prompt.is_empty())
+        .map(|prompt| {
+            container(
+                text(prompt.to_owned())
+                    .font(crate::theme_chrome::mono(ctx))
+                    .size(theme.type_size("body", 15.0))
+                    .color(theme.muted),
+            )
+            .padding(Padding::ZERO.bottom(12))
+        });
+    let line: Element<'a, Message> = if let Some(rec) = recording {
+        let secs = rec.duration_ms / 1000;
+        let clock = format!("{}:{:02}", secs / 60, secs % 60);
+        let mut bars = row![].spacing(2).align_y(Alignment::Center);
+        for &level in &rec.levels {
+            let h = 4.0 + (f32::from(level) / 255.0) * 18.0;
+            bars = bars.push(
+                container(Space::new().width(3).height(h))
+                    .style(move |_| crate::style::rounded(theme.accent, 1.5)),
+            );
+        }
+        let status: Element<'a, Message> = if rec.sending {
+            text("Sending voice message...")
+                .size(14)
+                .color(theme.muted)
+                .into()
+        } else {
+            row![
+                container(Space::new().width(10).height(10))
+                    .style(move |_| crate::style::rounded(theme.danger, 5)),
+                text(clock)
+                    .size(14)
+                    .font(crate::fonts::SEMIBOLD)
+                    .color(theme.text),
+                container(bars)
+                    .width(Length::Fill)
+                    .height(24)
+                    .align_y(Alignment::Center)
+                    .clip(true),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        row![
+            ctx.look
+                .icon_button(
+                    Icon::Trash,
+                    "Cancel recording",
+                    (!rec.sending).then_some(Message::Write(Event::CancelVoiceRecording)),
+                )
+                .size(32.0, 20),
+            container(status).width(Length::Fill),
+            controls::action(
+                theme,
+                if rec.sending { "Sending..." } else { "Send" },
+                controls::Kind::Primary,
+                (!rec.sending).then_some(Message::Write(Event::SendVoiceRecording)),
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([6, 10])
+        .into()
+    } else {
+        let mut line = row![lift(plus)];
+        if let Some(prompt) = prompt {
+            line = line.push(prompt);
+        }
+        line.push(field)
+            .push(buttons)
+            .spacing(6)
+            .align_y(Alignment::End)
+            .padding(Padding::ZERO.left(INSET).right(8))
+            .into()
+    };
     let ground = if look.enabled {
-        theme.composer
+        theme.token_colour("composer", theme.composer)
     } else {
         theme.field
     };
     // Discord's outline: faint, and a notch lighter with the keys.
     let edge = if ctx.composer.focused {
-        faded(theme.muted, 0.55)
+        theme.token_colour("composer-focus", faded(theme.muted, 0.55))
     } else {
         theme.outline_field
     };
+    let surface_radius = theme.surface_radius("composer", 10.0);
     let radius = if replying {
-        corners([0.0, 0.0, 10.0, 10.0])
+        corners([0.0, 0.0, surface_radius, surface_radius])
     } else {
-        10.0.into()
+        surface_radius.into()
     };
-    let mut inside = column![];
+    let mut border = theme.surface_border("composer", 10.0, 1.0, edge);
+    border.radius = radius;
+    let outline_fallback = border;
+    if theme.outline("composer").is_some() {
+        border.width = 0.0;
+    }
+    let shadow = theme.surface_shadow("composer", iced::Shadow::default());
+    let mut inside = column![preview_view(ctx, Writing::Draft)];
     if let Some(tray) = crate::uploads::tray(ctx) {
         inside = inside.push(tray);
     }
-    let frame = container(inside.push(line))
-        .width(Length::Fill)
-        .style(move |_| crate::style::outlined(ground, edge, radius));
+    // A theme's composer art lies over the field's ground, under its
+    // words and buttons, as in Slint; a glass composer's field is the
+    // glass (the blur under the theme's ground) rather than a solid ground.
+    let surface = yapfast_core::themes::package::art::ArtSurface::Composer;
+    let art = crate::theme_art::art_layers(ctx, surface, surface_radius);
+    let glass = crate::theme_art::glass_under(ctx, surface, surface_radius);
+    let solid = glass.is_none();
+    let frame: Element<'a, Message> = if art.is_some() || glass.is_some() {
+        let mut stack = iced::widget::Stack::with_children([container(inside.push(line))
+            .width(Length::Fill)
+            .into()]);
+        if let Some(art) = art {
+            stack = stack.push_under(art);
+        }
+        if let Some(glass) = glass {
+            stack = stack.push_under(glass);
+        }
+        stack
+            .push_under(
+                container(Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: solid.then(|| ground.into()),
+                        border,
+                        shadow,
+                        ..Default::default()
+                    }),
+            )
+            .into()
+    } else {
+        container(inside.push(line))
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(ground.into()),
+                border,
+                shadow,
+                ..Default::default()
+            })
+            .into()
+    };
+    let frame = crate::theme_art::outlined(
+        frame,
+        ctx,
+        yapfast_core::themes::layout::BorderPlace::Composer,
+        "composer",
+        10.0,
+        outline_fallback.width,
+        outline_fallback.color,
+    );
     Popover::new(
         frame,
         crate::suggest::suggestions_view(ctx, Writing::Draft),
@@ -961,11 +1485,10 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
 
 /// The bar over the field while replying: who to, the mention's toggle,
 /// and the cancel.
-fn reply_bar<'a>(ctx: crate::ctx::Ctx<'a>, label: String, ping: bool) -> Element<'a, Message> {
+fn reply_bar<'a>(ctx: crate::ctx::Ctx<'a>, reply: ReplyBar<'a>) -> Element<'a, Message> {
     reply_bar_for(
         ctx,
-        label,
-        ping,
+        reply,
         Message::Write(Event::TogglePing),
         Message::Write(Event::CancelReply),
     )
@@ -975,19 +1498,24 @@ fn reply_bar<'a>(ctx: crate::ctx::Ctx<'a>, label: String, ping: bool) -> Element
 /// (`toggle`) and the cancel (`cancel`).
 pub fn reply_bar_for<'a>(
     ctx: crate::ctx::Ctx<'a>,
-    label: String,
-    ping: bool,
+    reply: ReplyBar<'a>,
     toggle: Message,
     cancel: Message,
 ) -> Element<'a, Message> {
     let theme = ctx.look.theme;
     let ground = theme.sidebar;
-    let ink = if ping { theme.accent } else { theme.muted };
+    let ink = if reply.ping {
+        theme.accent
+    } else {
+        theme.muted
+    };
     let toggle = button(
-        text(if ping { "@ On" } else { "@ Off" })
+        text(if reply.ping { "@ On" } else { "@ Off" })
             .size(13)
             .font(BOLD)
-            .color(ink),
+            .color(ink)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
     )
     .padding([0, 8])
     .height(28)
@@ -1002,11 +1530,20 @@ pub fn reply_bar_for<'a>(
     container(
         row![
             ctx.look.glyph(Icon::Reply, 16, theme.muted),
-            text(label)
-                .size(14)
-                .color(theme.secondary)
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill),
+            container(ctx.inline_emoji_line(
+                &["Replying to ", reply.author, ": "],
+                reply.body,
+                reply.emoji,
+                crate::markdown::Look {
+                    size: theme.type_size("small", 14.0),
+                    line_height: 20.0,
+                    ink: theme.secondary,
+                },
+                16,
+                false,
+            ))
+            .width(Length::Fill)
+            .clip(true),
             toggle,
             ctx.look
                 .icon_button(Icon::X, "Cancel reply", cancel)

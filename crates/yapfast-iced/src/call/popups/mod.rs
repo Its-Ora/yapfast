@@ -1,12 +1,13 @@
 //! What opens from the call's controls, above the control: the device menus
-//! (with the microphone's level and noise suppression), the share menu, the
-//! soundboard; and someone's voice menu, their volumes over their rows.
+//! (with the microphone's level and noise suppression), the share menu
+//! (with a setting's choices beside it), the soundboard; and someone's
+//! voice menu, their volumes over their rows.
 
 use std::borrow::Cow;
 
 use iced::{
     Element, Point, Task,
-    widget::{container, opaque, operation},
+    widget::{column, container, opaque, operation},
 };
 use yapfast_core::{meter::InputMeter, voice::Command};
 
@@ -49,6 +50,7 @@ pub(super) fn open_popup(app: &mut App, popup: Popup) -> Task<Message> {
             }
             app.call.popup = Some(popup);
         }
+        Popup::SoundboardVolume | Popup::DmOptions => app.call.popup = Some(popup),
         Popup::Soundboard => {
             let pictures: Vec<String> = app
                 .client
@@ -86,6 +88,7 @@ pub(super) fn open_popup(app: &mut App, popup: Popup) -> Task<Message> {
 pub fn close_popup(app: &mut App) {
     let link = app.call.popup == Some(Popup::Link);
     app.call.popup = None;
+    app.call.region_picker = None;
     if link {
         app.call.details.tab = super::LinkTab::Connection;
         crate::call::details::read_link(app);
@@ -93,12 +96,18 @@ pub fn close_popup(app: &mut App) {
     app.call.share = None;
     app.call.share_listing = None;
     app.call.listing = false;
+    app.call.soundboard_volume = None;
     app.call.meter = None;
 }
 
 /// The popup open from a control, above it.
-pub fn call_popup_view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
+pub fn call_popup_view<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    window_width: f32,
+) -> Option<Element<'a, Message>> {
     let popup = ctx.call.popup?;
+    // A setting's choices beside the share menu.
+    let mut beside = None;
     let (panel, width) = match popup {
         Popup::Input => (
             crate::call::popups::device::device_menu(ctx, true),
@@ -110,16 +119,25 @@ pub fn call_popup_view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Messa
         ),
         Popup::Share => {
             let share = ctx.call.share.as_ref()?;
-            let width = if share.screens.is_empty() {
+            let width = if share.screens.is_empty() && share.windows.is_empty() {
                 SHARE_NARROW
             } else {
                 SHARE_WIDE
-            };
+            }
+            .min((window_width - 16.0).max(48.0));
+            beside = crate::call::popups::share::side_list(ctx, share);
             (
                 crate::call::popups::share::share_menu(ctx, share, width),
                 width,
             )
         }
+        Popup::DmOptions => (dm_options(ctx)?, 270.0),
+        Popup::SoundboardVolume => (
+            container(device::call_soundboard_slider(ctx))
+                .padding([10, 14])
+                .into(),
+            DEVICE_WIDTH,
+        ),
         Popup::Soundboard => (
             crate::call::popups::soundboard::soundboard(ctx),
             SOUNDBOARD_WIDTH,
@@ -139,13 +157,43 @@ pub fn call_popup_view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Messa
         }
     };
     let spot = ctx.call.spot.get();
-    let panel = container(panel)
+    let at = Point::new(spot.x - 6.0, spot.y - 6.0);
+    let mut place =
+        Place::new(opaque(popup_panel(ctx, panel, width)), at, 8.0).anchor(Anchor::Bottom);
+    // They stand beside their row as a menu's submenu beside its: on the
+    // right, or the left without room, and the menu doesn't move for them.
+    if let Some((list, width, row)) = beside {
+        // Through the outline, where the theme draws one, and the panel
+        // to the menu's parts.
+        let mut path = Vec::from_iter(ctx.look.theme.outline("menu").map(|_| 0));
+        path.push(0);
+        path.extend(row);
+        place = place.beside(
+            opaque(popup_panel(ctx, list, width)),
+            path,
+            crate::menus::PAD,
+            crate::menus::SUB_GAP,
+        );
+    }
+    Some(place.into())
+}
+
+/// A popup's panel, `width` wide.
+fn popup_panel<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    content: Element<'a, Message>,
+    width: f32,
+) -> Element<'a, Message> {
+    let panel = container(content)
         .width(width)
         .style(menu_panel(ctx.look.theme));
-    Some(
-        Place::new(opaque(panel), Point::new(spot.x - 6.0, spot.y - 6.0), 8.0)
-            .anchor(Anchor::Bottom)
-            .into(),
+    crate::controls::themed_outline(
+        panel,
+        ctx.look.theme,
+        "menu",
+        ctx.look.theme.menu_line,
+        1.0,
+        8.0,
     )
 }
 
@@ -169,4 +217,48 @@ fn popup_row<'a>(
     };
     ctx.look
         .menu_item(item, Light::Pointer, press.unwrap_or(Message::Nothing))
+}
+
+fn dm_options(ctx: crate::ctx::Ctx<'_>) -> Option<Element<'_, Message>> {
+    use super::Event;
+
+    let room = super::details::region_room(ctx)?;
+    let toggle = |label, checked, event| {
+        popup_row(
+            ctx,
+            label,
+            None,
+            None,
+            Check::Box(checked),
+            Some(Message::Call(event)),
+        )
+    };
+    Some(
+        column![
+            toggle(
+                "Show My Own Camera",
+                !ctx.call.hide_own_camera,
+                Event::ToggleOwnCamera
+            ),
+            toggle(
+                "Show Non-Video Participants",
+                !ctx.call.hide_non_video,
+                Event::ToggleNonVideo
+            ),
+            crate::controls::separator(ctx.look.theme),
+            popup_row(
+                ctx,
+                "Voice & Video Settings",
+                None,
+                Some(Icon::Settings),
+                Check::None,
+                Some(crate::app::settings(crate::settings::Event::Open(
+                    crate::settings::Section::Voice,
+                ))),
+            ),
+            container(super::details::region_picker(ctx, room)).padding([4, 8]),
+        ]
+        .padding(crate::menus::PAD)
+        .into(),
+    )
 }

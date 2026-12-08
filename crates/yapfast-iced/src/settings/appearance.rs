@@ -1,38 +1,41 @@
-//! Appearance: the themes as small windows drawn in their own colours (a
-//! click shows one at once and keeps it), New theme and each custom theme's
-//! pencil opening the editor, whose changes show at once (Save keeps them
-//! among the person's own themes, Cancel puts the theme from before back),
-//! and the profile switches. See docs/themes.md.
+//! Appearance's theme shortcuts and profile switches, and the dedicated
+//! Themes page: installed packages, the person's own themes, their options
+//! and performance. The editor's changes show at once; Save keeps them and
+//! Cancel puts the theme from before back. Appearance's Import menu accepts
+//! a theme file or clipboard text. See docs/themes.md.
+
+use std::path::{Path, PathBuf};
 
 use iced::{
-    Alignment, Border, Color, Element, Length,
-    widget::{Space, button, column, container, row, stack, text},
+    Alignment, Border, Color, Element, Length, Task,
+    widget::{Id, Space, button, column, container, operation, row, stack, text},
 };
 use yapfast_core::{
     application::Action,
     theme::{self as palette, Custom},
+    themes::Performance,
 };
 
-use super::{Drop, Event as SettingsEvent, Page, Settings};
+use super::{Card, Drop, Event as SettingsEvent, Key, Page, Section, Settings, theme_marketplace};
 use crate::{
     app::Message,
-    controls::{Kind, action, lights, placed},
+    controls::{self, Item, Kind, Light, action, lights, placed},
     ctx::{Cx, Pref as Shown, Request},
+    elide::elide,
     fonts::{BOLD, MEDIUM},
     form::{self, switch},
     pictures::Icon,
+    popover::{Popover, Side, Width},
     themes::color,
+    widgets::{ColourPad, Hsv, hsv_rgb, rgb_hsv},
 };
 
 /// A theme's tile: at least this wide, this tall, this far apart.
 const TILE: f32 = 150.0;
-const TILE_HEIGHT: f32 = 124.0;
+const TILE_HEIGHT: f32 = 118.0;
 const TILE_GAP: f32 = 12.0;
-/// The editor's colours: two columns from this width, each row this tall.
-const TWO_COLUMNS: f32 = 520.0;
-const COLOUR_GAP: f32 = 24.0;
-/// The name field.
-const NAME: &str = "theme-name";
+/// The open colour picker's code field.
+pub(crate) const COLOUR_CODE: &str = "theme-colour-code";
 
 /// The theme editor while it's open: the theme as edited, each colour's
 /// text and whether it's wrong, its name, and what it started from.
@@ -41,14 +44,22 @@ pub struct Editor {
     pub editing: Option<String>,
     pub base: &'static str,
     pub theme: palette::Theme,
+    /// The parts it colours on its own. One not set follows its colour, so
+    /// a new chat or text colour moves it too until it's given its own.
+    pub parts: palette::Parts,
     pub name: String,
-    /// Each colour's field, in `Theme::NAMES`' order: its name as
-    /// `layout.json` has it, its text and whether it's a colour.
+    /// Each colour's field, in `Theme::NAMES`' order and then the parts' in
+    /// `Parts::TOKENS`': its name as `layout.json` has it, its text and
+    /// whether it's a colour.
     pub fields: Vec<(String, String, bool)>,
     /// The theme a new one started as, among `palette::starts`.
     pub start: usize,
     /// Delete was pressed once; the next press deletes.
     pub confirming: bool,
+    /// Which colour's picker is open (by index in `fields`), and its HSV
+    /// while open so hue isn't lost on grey or black.
+    pub picker: Option<usize>,
+    pub hsv: Hsv,
 }
 
 impl Editor {
@@ -56,16 +67,20 @@ impl Editor {
         editing: Option<String>,
         base: &'static str,
         theme: palette::Theme,
+        parts: palette::Parts,
         name: String,
     ) -> Self {
         let mut editor = Self {
             editing,
             base,
             theme,
+            parts,
             name,
             fields: Vec::new(),
             start: 0,
             confirming: false,
+            picker: None,
+            hsv: [0.0; 3],
         };
         editor.fill();
         editor
@@ -75,15 +90,57 @@ impl Editor {
     fn fill(&mut self) {
         self.fields = palette::Theme::NAMES
             .iter()
+            .map(|name| palette::token(name))
+            .chain(palette::Parts::TOKENS.iter().map(|&part| part.to_owned()))
             .enumerate()
-            .filter_map(|(index, name)| {
-                Some((
-                    palette::token(name),
-                    palette::hex(self.theme.colour(index)?),
-                    false,
-                ))
-            })
+            .filter_map(|(index, token)| Some((token, palette::hex(self.colour(index)?), false)))
             .collect();
+    }
+
+    /// Field `index`'s colour as the window shows it: a part not set shows
+    /// the colour it follows.
+    fn colour(&self, index: usize) -> Option<palette::Colour> {
+        match index.checked_sub(palette::Theme::NAMES.len()) {
+            None => self.theme.colour(index),
+            Some(part) => self.parts.shown(part, &self.theme),
+        }
+    }
+
+    /// Gives field `index` `colour`; a part takes it as its own. Returns
+    /// whether the window's colours changed.
+    fn set(&mut self, index: usize, colour: palette::Colour) -> bool {
+        if self.colour(index) == Some(colour) {
+            return false;
+        }
+        match index.checked_sub(palette::Theme::NAMES.len()) {
+            None => {
+                let Some(slot) = self.theme.colour_mut(index) else {
+                    return false;
+                };
+                *slot = colour;
+                self.follow();
+            }
+            Some(part) => {
+                let Some(slot) = self.parts.own_mut(part) else {
+                    return false;
+                };
+                *slot = Some(colour);
+            }
+        }
+        true
+    }
+
+    /// The fields of the parts not set show the colours they follow.
+    fn follow(&mut self) {
+        let first = palette::Theme::NAMES.len();
+        for part in 0..palette::Parts::TOKENS.len() {
+            if self.parts.own(part) == Some(None)
+                && let Some(colour) = self.parts.shown(part, &self.theme)
+                && let Some(field) = self.fields.get_mut(first + part)
+            {
+                (field.1, field.2) = (palette::hex(colour), false);
+            }
+        }
     }
 
     /// Takes a colour's text as typed: the theme takes it if it's a colour.
@@ -94,33 +151,114 @@ impl Editor {
             return false;
         };
         (field.1, field.2) = (text, parsed.is_none());
-        match (parsed, self.theme.colour_mut(index)) {
-            (Some(colour), Some(slot)) if *slot != colour => {
-                *slot = colour;
-                true
+        if self.picker == Some(index)
+            && let Some(colour) = parsed
+        {
+            let rgb = colour.rgb_part();
+            if rgb != hsv_rgb(self.hsv) {
+                self.hsv = rgb_hsv(rgb);
             }
-            _ => false,
         }
+        parsed.is_some_and(|colour| self.set(index, colour))
+    }
+
+    /// Takes a colour chosen on the picker's pad, preserving the token's
+    /// existing alpha channel (e.g. `#rrggbbaa` tokens like `accent-soft`).
+    /// Returns whether the theme changed.
+    fn pick_hsv(&mut self, index: usize, hsv: Hsv) -> bool {
+        let Some(alpha) = self.colour(index).map(palette::Colour::alpha) else {
+            return false;
+        };
+        let colour = palette::Colour::from_argb((u32::from(alpha) << 24) | hsv_rgb(hsv));
+        let changed = self.set(index, colour);
+        if let Some(field) = self.fields.get_mut(index) {
+            (field.1, field.2) = (palette::hex(colour), false);
+        }
+        changed
     }
 
     fn valid(&self) -> bool {
         self.fields.iter().all(|(_, _, wrong)| !wrong)
+    }
+
+    /// The name in the field, or "My theme" if it holds none.
+    fn kept_name(&self) -> String {
+        match self.name.trim() {
+            "" => "My theme".to_owned(),
+            name => name.to_owned(),
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum Event {
     Choose(String),
+    Filter(ThemeFilter),
+    /// A tab of the page: leaving the creator or the editor cancels it.
+    Tab(theme_marketplace::Tab),
+    TurnOff,
+    Revert,
+    Performance(i32),
+    ReduceMotion(bool),
+    ReadableText(bool),
+    ThemeOption(String, String, serde_json::Value),
+    ThemeContent(String, bool),
+    ThemeNotificationSounds(String, bool),
+    ThemeInterfaceSounds(String, bool),
+    ThemeInterfaceVolume(String, u8),
+    ThemeTransitions(bool),
+    Creator(super::theme_creator::Event),
     New,
     Edit(String),
     Start(usize),
     Colour(usize, String),
+    /// Opens or closes a colour's picker (`Some(index)` toggles it, `None` closes).
+    Picker(Option<usize>),
+    /// A colour chosen on the open picker's pad.
+    Hsv(Hsv),
     Dark(bool),
     Name(String),
     Save,
     Cancel,
     Delete,
+    /// Opens the system's file dialog for a theme file to import.
+    Import,
+    /// The file it gave, by its path.
+    Imported(PathBuf),
+    /// Opens the system's file dialog to save the theme in the editor.
+    Export,
+    /// The name the file was saved under, or why it couldn't be.
+    Exported(String, Result<(), String>),
+    /// Puts the theme in the editor on the clipboard as a theme file's text.
+    Copy,
+    /// Reads the clipboard for a theme file's text to import.
+    Paste,
+    /// The clipboard's text, if it held any.
+    Pasted(Option<String>),
     Profile(Cosmetic, bool),
+    /// Draws a theme's text glow, or leaves it out.
+    TextGlow(bool),
+    /// Lists people's connections on the floating profile card, or leaves
+    /// them to the full profile.
+    CardConnections(bool),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeFilter {
+    #[default]
+    All,
+    Dark,
+    Light,
+}
+
+impl ThemeFilter {
+    fn includes(self, theme: &palette::Theme) -> bool {
+        match self {
+            Self::All => true,
+            Self::Dark => theme.dark,
+            Self::Light => !theme.dark,
+        }
+    }
 }
 
 /// Appearance's profile switches.
@@ -131,52 +269,171 @@ pub enum Cosmetic {
     Nameplates,
     Moving,
     NameStyles,
+    /// Role colour gradients, which are drawing rather than fetching.
+    NameColours,
     ServerTags,
+    Badges,
     Frames,
+    Background,
+    /// The member list's activity cards, which keep their own pref,
+    /// `activity_cards_hidden`, the panel's eye also writes.
+    MemberActivity,
 }
 
-fn theme_message(event: Event) -> Message {
-    Message::Settings(SettingsEvent::Theme(event))
+pub(super) fn theme_message(event: Event) -> Message {
+    crate::app::settings(SettingsEvent::Theme(event))
+}
+
+pub(super) fn marketplace_message(event: theme_marketplace::Event) -> Message {
+    crate::app::settings(SettingsEvent::Marketplace(event))
 }
 
 impl Settings {
-    pub(super) fn theme_event(&mut self, event: Event, cx: &mut Cx<'_>) {
+    pub(super) fn theme_event(&mut self, event: Event, cx: &mut Cx<'_>) -> iced::Task<Message> {
         match event {
-            Event::Choose(id) => choose(cx, &id),
-            Event::New => self.new_theme(cx),
+            Event::Creator(event) => return self.creator_event(event, cx),
+            Event::Choose(id) => {
+                self.theme_note = None;
+                choose(cx, &id);
+            }
+            Event::Filter(filter) => self.theme_filter = filter,
+            Event::Tab(tab) => {
+                self.cancel_theme(cx);
+                return self.update(
+                    SettingsEvent::Marketplace(theme_marketplace::Event::Tab(tab)),
+                    cx,
+                );
+            }
+            Event::TurnOff => {
+                // Off stays off: no theme is kept in layout.json, so the
+                // default shows at the next start too, and the theme that
+                // was showing is the one Back returns to.
+                cx.themes.turn_off(cx.client.root());
+                // A trial ends with it: what it was given goes.
+                cx.layout.theme_sounds.remove("trial");
+                cx.layout.theme_content.remove("trial");
+                cx.layout.theme = None;
+                cx.layout.previous_theme = cx.themes.previous().map(|(id, _)| id.to_owned());
+                cx.request(Request::Changed(Shown::Theme));
+            }
+            Event::Revert => {
+                if cx.themes.revert(cx.client.root()) {
+                    cx.request(Request::Changed(Shown::Theme));
+                }
+            }
+            Event::Performance(index) => {
+                self.open = None;
+                let performance = Performance::from_index(index);
+                cx.layout.theme_performance = performance;
+                cx.keep("theme_performance", performance);
+                cx.themes
+                    .motion_changed(performance, cx.layout.reduced_motion());
+                cx.request(Request::Changed(Shown::Theme));
+            }
+            Event::ReduceMotion(on) => super::pages::choose_reduced_motion(cx, on),
+            Event::ReadableText(on) => {
+                cx.layout.readable_text = on;
+                cx.keep("readable_text", on);
+                cx.themes.readable_changed(on);
+                cx.request(Request::Changed(Shown::Theme));
+            }
+            // Drawing, not data: the window draws it again and the core is
+            // told nothing.
+            Event::TextGlow(on) => {
+                cx.layout.prefs.text_glow = Some(on);
+                cx.keep("text_glow", on);
+                cx.request(Request::Changed(Shown::Theme));
+            }
+            // The window's alone: the card reads it as it's drawn, and the
+            // core is told nothing.
+            Event::CardConnections(on) => {
+                cx.layout.prefs.card_connections = on;
+                cx.keep("card_connections", on);
+                cx.touch();
+            }
+            Event::ThemeOption(id, option, value) => {
+                let Some(choices) = cx.themes.set_option(
+                    &id,
+                    &option,
+                    value,
+                    cx.layout.theme_performance,
+                    cx.layout.reduced_motion(),
+                ) else {
+                    return iced::Task::none();
+                };
+                if choices.is_empty() {
+                    cx.layout.theme_options.remove(&id);
+                } else {
+                    cx.layout.theme_options.insert(id, choices);
+                }
+                cx.keep("theme_options", &cx.layout.theme_options);
+                cx.request(Request::Changed(Shown::Theme));
+            }
+            Event::ThemeContent(id, on) => {
+                if on {
+                    cx.layout.theme_content.insert(id);
+                } else {
+                    cx.layout.theme_content.remove(&id);
+                }
+                cx.keep("theme_content", &cx.layout.theme_content);
+                cx.request(Request::Changed(Shown::Theme));
+            }
+            Event::ThemeNotificationSounds(id, on) => {
+                change_sound_prefs(cx, &id, |prefs| prefs.on = on);
+            }
+            Event::ThemeInterfaceSounds(id, on) => {
+                change_sound_prefs(cx, &id, |prefs| prefs.interface = on);
+            }
+            Event::ThemeInterfaceVolume(id, volume) => {
+                change_sound_prefs(cx, &id, |prefs| prefs.volume = volume.min(100));
+            }
+            Event::ThemeTransitions(on) => {
+                cx.layout.theme_transitions = on;
+                cx.keep("theme_transitions", on);
+            }
+            Event::New => {
+                self.theme_note = None;
+                self.new_theme(cx);
+            }
             Event::Edit(id) => {
+                if self.edit_creator(&id, cx) {
+                    return iced::Task::none();
+                }
                 let Some(custom) = cx.themes.custom.iter().find(|custom| custom.id == id) else {
-                    return;
+                    return iced::Task::none();
                 };
                 let editor = Editor::new(
                     Some(custom.id.clone()),
                     custom.base,
                     custom.theme,
+                    custom.parts,
                     custom.name.clone(),
                 );
                 self.open_editor(editor, cx);
             }
             Event::Start(index) => {
                 let starts: Vec<_> = palette::starts(&cx.themes.custom)
-                    .map(|start| (start.base, start.theme, copy_name(start.name)))
+                    .map(|start| (start.base, start.theme, start.parts, copy_name(start.name)))
                     .collect();
                 let Some(editor) = self.editor.as_mut() else {
-                    return;
+                    return iced::Task::none();
                 };
-                let Some((base, theme, name)) = starts.get(index).cloned() else {
-                    return;
+                let Some((base, theme, parts, name)) = starts.get(index).cloned() else {
+                    return iced::Task::none();
                 };
                 // It takes the new start's name too, unless the person
                 // named it.
                 if starts
                     .get(editor.start)
-                    .is_some_and(|before| before.2 == editor.name)
+                    .is_some_and(|before| before.3 == editor.name)
                 {
                     editor.name = name;
                 }
                 editor.base = base;
                 editor.theme = theme;
+                editor.parts = parts;
                 editor.start = index;
+                editor.picker = None;
                 editor.fill();
                 self.open = None;
                 self.show_edited(cx);
@@ -187,6 +444,34 @@ impl Settings {
                     .as_mut()
                     .is_some_and(|editor| editor.edit(index, text));
                 if changed {
+                    self.show_edited(cx);
+                }
+            }
+            Event::Picker(which) => {
+                let Some(editor) = self.editor.as_mut() else {
+                    return Task::none();
+                };
+                self.open = None;
+                match which {
+                    Some(index) if editor.picker != Some(index) => {
+                        if let Some(colour) = editor.colour(index) {
+                            editor.picker = Some(index);
+                            editor.hsv = rgb_hsv(colour.rgb_part());
+                            return operation::focus(Id::new(COLOUR_CODE));
+                        }
+                    }
+                    _ => editor.picker = None,
+                }
+            }
+            Event::Hsv(hsv) => {
+                let Some(editor) = self.editor.as_mut() else {
+                    return Task::none();
+                };
+                let Some(index) = editor.picker else {
+                    return Task::none();
+                };
+                editor.hsv = hsv;
+                if editor.pick_hsv(index, hsv) {
                     self.show_edited(cx);
                 }
             }
@@ -204,8 +489,22 @@ impl Settings {
             Event::Save => self.save_theme(cx),
             Event::Cancel => self.cancel_theme(cx),
             Event::Delete => self.delete_theme(cx),
+            Event::Import => {
+                self.open = None;
+                return import_dialog();
+            }
+            Event::Imported(path) => self.import_theme(&path, cx),
+            Event::Export => return self.export_dialog(),
+            Event::Exported(name, result) => self.exported(&name, result),
+            Event::Copy => return self.copy_theme(),
+            Event::Paste => {
+                self.open = None;
+                return iced::clipboard::read().map(|text| theme_message(Event::Pasted(text)));
+            }
+            Event::Pasted(text) => self.paste_theme(text.as_deref(), cx),
             Event::Profile(cosmetic, on) => self::cosmetic(cx, cosmetic, on),
         }
+        iced::Task::none()
     }
 
     /// Opens the editor on a copy of the theme shown, which can start from
@@ -218,6 +517,7 @@ impl Settings {
                     start.id.to_owned(),
                     start.base,
                     start.theme,
+                    start.parts,
                     copy_name(start.name),
                 )
             })
@@ -226,13 +526,17 @@ impl Settings {
             .iter()
             .position(|(id, ..)| id == current)
             .unwrap_or(0);
-        let (_, base, theme, name) = starts[start].clone();
-        let mut editor = Editor::new(None, base, theme, name);
+        let (_, base, theme, parts, name) = starts[start].clone();
+        let mut editor = Editor::new(None, base, theme, parts, name);
         editor.start = start;
         self.open_editor(editor, cx);
     }
 
     fn open_editor(&mut self, editor: Editor, cx: &mut Cx<'_>) {
+        // As in the Slint build, New theme and Edit in Appearance lead to the
+        // creator inside Settings → Themes rather than turning Appearance
+        // into a second theme-management page.
+        self.section = Some(Section::Themes);
         self.editor = Some(editor);
         self.show_edited(cx);
     }
@@ -243,12 +547,12 @@ impl Settings {
             return;
         };
         let id = editor.editing.as_deref().unwrap_or("editing");
-        self.preview = Some(crate::themes::theme(id, &editor.theme));
+        self.preview = Some(crate::themes::custom_theme(id, &editor.theme, editor.parts));
         cx.request(Request::Changed(Shown::Theme));
     }
 
     /// Closes the editor: the window shows the theme chosen again.
-    fn close_editor(&mut self, cx: &mut Cx<'_>) -> Option<Editor> {
+    pub(super) fn close_editor(&mut self, cx: &mut Cx<'_>) -> Option<Editor> {
         let editor = self.editor.take()?;
         if self.preview.take().is_some() {
             cx.request(Request::Changed(Shown::Theme));
@@ -264,10 +568,8 @@ impl Settings {
         let Some(editor) = self.close_editor(cx) else {
             return;
         };
-        let name = match editor.name.trim() {
-            "" => "My theme".to_owned(),
-            name => name.to_owned(),
-        };
+        self.theme_note = None;
+        let name = editor.kept_name();
         let custom = &mut cx.themes.custom;
         let saved = editor
             .editing
@@ -277,6 +579,7 @@ impl Settings {
             Some(saved) => {
                 saved.name = name;
                 saved.theme = editor.theme;
+                saved.parts = editor.parts;
                 saved.id.clone()
             }
             None => {
@@ -286,6 +589,9 @@ impl Settings {
                     name,
                     base: editor.base,
                     theme: editor.theme,
+                    parts: editor.parts,
+                    creator: None,
+                    folder: None,
                 });
                 id
             }
@@ -294,9 +600,144 @@ impl Settings {
         choose(cx, &id);
     }
 
+    /// The theme in the editor as a file to share, and the name to suggest
+    /// for it: nothing while a colour's field holds no colour, or the
+    /// editor is closed.
+    pub(crate) fn theme_file(&self) -> Option<(String, String)> {
+        let editor = self.editor.as_ref().filter(|editor| editor.valid())?;
+        let name = editor.kept_name();
+        let text = palette::export(&name, editor.base, &editor.theme, &editor.parts);
+        Some((palette::file_name(&name), text))
+    }
+
+    /// Asks where to save the theme in the editor.
+    fn export_dialog(&self) -> iced::Task<Message> {
+        let Some((file_name, text)) = self.theme_file() else {
+            return iced::Task::none();
+        };
+        iced::Task::perform(
+            async move {
+                let file = rfd::AsyncFileDialog::new()
+                    .set_title("Export theme")
+                    .set_file_name(file_name)
+                    .add_filter("Yapfast theme", &["json"])
+                    .save_file()
+                    .await?;
+                let result = std::fs::write(file.path(), text).map_err(|error| error.to_string());
+                Some((file.file_name(), result))
+            },
+            |saved| match saved {
+                Some((name, result)) => theme_message(Event::Exported(name, result)),
+                None => Message::Nothing,
+            },
+        )
+    }
+
+    /// Says how writing the theme file went.
+    fn exported(&mut self, name: &str, result: Result<(), String>) {
+        self.theme_note = Some(match result {
+            Ok(()) => (format!("Exported to {name}."), false),
+            Err(error) => {
+                tracing::warn!(%error, "could not write a theme file");
+                (format!("Couldn't save the theme file: {error}"), true)
+            }
+        });
+    }
+
+    /// Puts the theme in the editor on the clipboard, as the text Export
+    /// would write to a file.
+    fn copy_theme(&mut self) -> iced::Task<Message> {
+        let Some((_, text)) = self.theme_file() else {
+            return iced::Task::none();
+        };
+        self.theme_note = Some(("Copied the theme to the clipboard.".to_owned(), false));
+        iced::clipboard::write(text)
+    }
+
+    /// Keeps the theme in the clipboard's text among the person's own, as
+    /// Import does a file's.
+    fn paste_theme(&mut self, text: Option<&str>, cx: &mut Cx<'_>) {
+        if self.editing_theme() {
+            return;
+        }
+        match text {
+            Some(text) if !text.trim().is_empty() => self.keep_theme_file(text.as_bytes(), cx),
+            _ => self.theme_note = Some(("The clipboard holds no text.".to_owned(), true)),
+        }
+    }
+
+    /// Whether a theme is being edited, saying so: nothing is imported
+    /// meanwhile, as the colours the window shows are the edit's.
+    fn editing_theme(&mut self) -> bool {
+        let editing = self.editor.is_some() || self.creator.is_some();
+        if editing {
+            self.theme_note = Some((
+                "Save or cancel the theme being edited first.".to_owned(),
+                true,
+            ));
+        }
+        editing
+    }
+
+    /// Keeps the theme in a file among the person's own, and chooses it, or
+    /// says why it can't. Nothing changes while the editor is open: the
+    /// colours the window shows are the edit's.
+    fn import_theme(&mut self, path: &Path, cx: &mut Cx<'_>) {
+        use std::io::Read;
+        if self.editing_theme() {
+            return;
+        }
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(path)
+            .and_then(|file| file.take(palette::FILE_LIMIT + 1).read_to_end(&mut bytes));
+        if let Err(error) = read {
+            tracing::warn!(%error, "could not read a theme file");
+            self.theme_note = Some((format!("Couldn't read the file: {error}"), true));
+            return;
+        }
+        self.keep_theme_file(&bytes, cx);
+    }
+
+    /// Keeps the theme in a theme file's bytes among the person's own, and
+    /// chooses it, or says why it can't.
+    fn keep_theme_file(&mut self, bytes: &[u8], cx: &mut Cx<'_>) {
+        let imported = match palette::import(bytes) {
+            Ok(imported) => imported,
+            Err(error) => {
+                self.theme_note = Some((error.to_string(), true));
+                return;
+            }
+        };
+        let custom = &mut cx.themes.custom;
+        let id = palette::new_id(custom);
+        custom.push(Custom {
+            id: id.clone(),
+            name: imported.name.clone(),
+            base: imported.base,
+            theme: imported.theme,
+            parts: imported.parts,
+            creator: None,
+            folder: None,
+        });
+        cx.keep("custom_themes", &cx.themes.custom);
+        choose(cx, &id);
+        let skipped = match imported.skipped {
+            0 => String::new(),
+            1 => " 1 colour in the file isn't a colour, so it uses the base theme's.".to_owned(),
+            skipped => format!(
+                " {skipped} colours in the file aren't colours, so it uses the base theme's."
+            ),
+        };
+        let note = format!("Imported {}.{skipped}", imported.name);
+        self.theme_note = Some((note, false));
+    }
+
     /// Closes the editor and shows the theme from before it opened.
     pub(super) fn cancel_theme(&mut self, cx: &mut Cx<'_>) {
-        self.close_editor(cx);
+        if self.close_editor(cx).is_some() {
+            self.theme_note = None;
+        }
+        self.close_creator(cx);
     }
 
     /// Deletes the theme edited; if it was the chosen one, Yap shows.
@@ -311,14 +752,35 @@ impl Settings {
         let Some(editor) = self.close_editor(cx) else {
             return;
         };
+        self.theme_note = None;
         if let Some(id) = editor.editing {
-            cx.themes.custom.retain(|custom| custom.id != id);
+            let changed = cx.themes.forget_custom(cx.client.root(), &id);
+            cx.layout.custom_themes.clone_from(&cx.themes.custom);
             cx.keep("custom_themes", &cx.themes.custom);
+            if changed {
+                cx.request(Request::Changed(Shown::Theme));
+            }
         }
-        let (id, _) = palette::chosen(cx.themes.chosen.as_deref(), &cx.themes.custom);
-        let id = id.to_owned();
-        choose(cx, &id);
     }
+}
+
+/// The system's file dialog for a theme file: `Event::Imported` with it, or
+/// nothing if it's closed.
+fn import_dialog() -> iced::Task<Message> {
+    iced::Task::perform(
+        async {
+            rfd::AsyncFileDialog::new()
+                .set_title("Import theme")
+                .add_filter("Yapfast theme", &["json"])
+                .pick_file()
+                .await
+                .map(|file| file.path().to_owned())
+        },
+        |path| match path {
+            Some(path) => theme_message(Event::Imported(path)),
+            None => Message::Nothing,
+        },
+    )
 }
 
 /// Chooses the theme `id` and keeps the choice, if there's such a theme:
@@ -328,11 +790,47 @@ fn choose(cx: &mut Cx<'_>, id: &str) {
         return;
     };
     cx.themes.choose(cx.client.root(), &theme.id);
-    cx.request(Request::Changed(Shown::Theme));
+    cx.request(Request::ThemeApplied);
+}
+
+/// Changes one applied package's sound choices, omitting the map entry when
+/// every value is the Slint build's default. Notification replacements are
+/// reapplied immediately when this is the active theme.
+fn change_sound_prefs(
+    cx: &mut Cx<'_>,
+    id: &str,
+    change: impl FnOnce(&mut crate::themes::SoundPrefs),
+) {
+    let Some(mut prefs) = cx.themes.sound_prefs(id) else {
+        return;
+    };
+    change(&mut prefs);
+    if !cx.themes.set_sound_prefs(id, prefs) {
+        return;
+    }
+    if prefs == crate::themes::SoundPrefs::default() {
+        cx.layout.theme_sounds.remove(id);
+    } else {
+        cx.layout.theme_sounds.insert(id.to_owned(), prefs);
+    }
+    cx.keep("theme_sounds", &cx.layout.theme_sounds);
+    let active = cx.themes.chosen_id().to_owned();
+    if active == id {
+        cx.themes.apply_sounds(&active);
+    }
 }
 
 /// A profile switch: kept, and the core told what may now show.
 fn cosmetic(cx: &mut Cx<'_>, cosmetic: Cosmetic, on: bool) {
+    // The member list's activity cards aren't a profile's cosmetic: the
+    // core holds whether they show, as the panel's eye leaves it, and the
+    // layout keeps it under the eye's key.
+    if cosmetic == Cosmetic::MemberActivity {
+        cx.keep("activity_cards_hidden", !on);
+        cx.dispatch(Action::ActivityCardsHidden(!on));
+        cx.request(Request::Changed(Shown::Roster));
+        return;
+    }
     let prefs = &mut cx.layout.prefs;
     let (slot, key) = match cosmetic {
         Cosmetic::Effects => (&mut prefs.profile_effects, "profile_effects"),
@@ -340,8 +838,12 @@ fn cosmetic(cx: &mut Cx<'_>, cosmetic: Cosmetic, on: bool) {
         Cosmetic::Nameplates => (&mut prefs.nameplates, "nameplates"),
         Cosmetic::Moving => (&mut prefs.moving_cosmetics, "moving_cosmetics"),
         Cosmetic::NameStyles => (&mut prefs.name_styles, "name_styles"),
+        Cosmetic::NameColours => (&mut prefs.name_colours, "name_colours"),
         Cosmetic::ServerTags => (&mut prefs.server_tags, "server_tags"),
+        Cosmetic::Badges => (&mut prefs.badges, "badges"),
         Cosmetic::Frames => (&mut prefs.profile_frames, "profile_frames"),
+        Cosmetic::Background => (&mut prefs.profile_backgrounds, "profile_backgrounds"),
+        Cosmetic::MemberActivity => return,
     };
     *slot = Some(on);
     cx.keep(key, on);
@@ -356,117 +858,348 @@ fn cosmetic(cx: &mut Cx<'_>, cosmetic: Cosmetic, on: bool) {
 
 impl<'a> Page<'a> {
     pub(super) fn appearance_page(self) -> Element<'a, Message> {
-        let settings = self.s;
         let theme = self.cx.look.theme;
-        if let Some(editor) = &settings.editor {
-            return self.editor_view(editor, settings.open == Some(Drop::Start));
-        }
-        let tiles = self.theme_tiles();
+        let tiles = self.theme_tiles(true);
         let prefs = &self.cx.layout.prefs;
         let cosmetics = prefs.cosmetics();
-        let profile = |label, description, on: bool, which| {
-            switch(label, on, Some(theme_message(Event::Profile(which, !on))))
-                .description(description)
+        let profile = |key, on: bool, which| {
+            self.switch(key, on, Some(theme_message(Event::Profile(which, !on))))
                 .view(self.cx.look)
         };
-        form::page([
-            form::title(theme, "Appearance"),
-            form::group([
-                form::beside(
-                    form::heading(theme, "THEME"),
-                    action(theme, "New theme", Kind::Plain, Some(theme_message(Event::New)))
-                        .small()
-                        .icon(self.cx.look.icon(Icon::Plus, 16, crate::theme::rgb(theme.text))),
+        // The applied package's own options, as Themes has them too.
+        let theme_options = self
+            .cx
+            .themes
+            .installed
+            .iter()
+            .find(|installed| self.cx.themes.chosen_id() == installed.id)
+            .map(|installed| self.theme_option_rows(installed))
+            .unwrap_or_default();
+        let installed_name = self
+            .cx
+            .themes
+            .installed
+            .iter()
+            .find(|installed| self.cx.themes.chosen_id() == installed.id)
+            .map(|installed| installed.name.clone());
+        let toggle_import = crate::app::settings(SettingsEvent::Drop(Drop::ThemeImport));
+        let import_menu = (self.s.open == Some(Drop::ThemeImport)).then(|| {
+            let items = [
+                ("From file", Icon::Folder, Event::Import),
+                ("From clipboard", Icon::Paste, Event::Paste),
+            ];
+            let mut choices = column![].padding(4);
+            for (label, icon, event) in items {
+                choices = choices.push(self.cx.look.menu_item(
+                    Item {
+                        label: label.into(),
+                        icon: Some(icon),
+                        danger: false,
+                        slot: true,
+                        disabled: false,
+                        subtitle: None,
+                        check: Default::default(),
+                    },
+                    Light::Pointer,
+                    theme_message(event),
+                ));
+            }
+            container(choices).style(controls::menu_panel(theme)).into()
+        });
+        let import: Element<'a, Message> = Popover::new(
+            action(theme, "Import", Kind::Plain, Some(toggle_import.clone()))
+                .small()
+                .icon(
+                    self.cx
+                        .look
+                        .icon(Icon::ChevronDown, 14, crate::theme::rgb(theme.text)),
                 ),
-                tiles,
-            ]),
-            self.title_bar_switch(),
-            column![
-                form::heading(theme, "PROFILES"),
-                profile(
-                    "Play profile effects",
-                    "The animations some people put over their profile cards.",
+            import_menu,
+            Side::Below,
+        )
+        .width(Width::Own(180.0))
+        .right()
+        .gap(6.0)
+        .outside(toggle_import)
+        .into();
+        let actions = row![
+            action(
+                theme,
+                "Browse themes",
+                Kind::Plain,
+                Some(crate::app::settings(SettingsEvent::Open(Section::Themes))),
+            )
+            .small()
+            .icon(
+                self.cx
+                    .look
+                    .icon(Icon::Brush, 16, crate::theme::rgb(theme.text))
+            ),
+            import,
+            action(
+                theme,
+                "New theme",
+                Kind::Plain,
+                Some(theme_message(Event::New))
+            )
+            .small()
+            .icon(
+                self.cx
+                    .look
+                    .icon(Icon::Plus, 16, crate::theme::rgb(theme.text))
+            ),
+        ]
+        .spacing(8);
+        let filters = yapfast_iced_kit::theme_page::tabs(
+            theme,
+            [
+                ("All", ThemeFilter::All),
+                ("Dark", ThemeFilter::Dark),
+                ("Light", ThemeFilter::Light),
+            ]
+            .map(|(label, filter)| {
+                (
+                    label,
+                    self.s.theme_filter == filter,
+                    theme_message(Event::Filter(filter)),
+                )
+            }),
+        );
+        let filter_bar = if let Some(name) = self.cx.themes.chosen_name() {
+            let line = theme.line;
+            let rule = container(Space::new())
+                .width(Length::Fill)
+                .height(1)
+                .style(move |_| crate::style::fill(line));
+            let bar = form::beside(
+                filters,
+                container(
+                    text(format!("Current: {name}"))
+                        .size(13)
+                        .color(theme.muted)
+                        .align_x(Alignment::End),
+                )
+                .max_width(244),
+            );
+            stack![
+                container(rule)
+                    .height(yapfast_iced_kit::theme_page::TABS)
+                    .align_y(Alignment::End),
+                bar,
+            ]
+            .into()
+        } else {
+            filters
+        };
+        let installed_note: Element<'a, Message> = installed_name.map_or_else(
+            || Space::new().height(0).into(),
+            |name| {
+                form::note(
+                    theme,
+                    format!(
+                        "Showing {name}, an installed theme. Choose one above, or manage it in Themes."
+                    ),
+                )
+            },
+        );
+        let look = self.cx.look;
+        let layout = self.cx.layout;
+        let mut parts: Vec<Element<'a, Message>> = self.theme_note().into_iter().collect();
+        parts.extend(
+            self.card_with(Card::Theme, actions)
+                .push(form::padded(
+                    column![filter_bar, tiles, installed_note].spacing(form::TIGHT),
+                ))
+                .view(look),
+        );
+        parts.extend(
+            form::section("Theme options")
+                .extend(theme_options)
+                .view(look),
+        );
+        parts.extend(self.card(Card::Font).extend(self.font_rows()).view(look));
+        let glow = prefs.text_glow.unwrap_or(true);
+        parts.extend(
+            self.card(Card::Text)
+                .push(
+                    self.switch(
+                        Key::ReadableText,
+                        layout.readable_text,
+                        Some(theme_message(Event::ReadableText(!layout.readable_text))),
+                    )
+                    .view(look),
+                )
+                .push(
+                    self.switch(
+                        Key::TextGlow,
+                        glow,
+                        Some(theme_message(Event::TextGlow(!glow))),
+                    )
+                    .view(look),
+                )
+                .view(look),
+        );
+        parts.extend(self.menus());
+        let people = layout.dock_people;
+        parts.extend(
+            self.card(Card::Sidebar)
+                .push(
+                    self.switch(
+                        Key::DockPeople,
+                        people,
+                        Some(crate::app::settings(SettingsEvent::Voice(
+                            super::voice::Event::DockPeople(!people),
+                        ))),
+                    )
+                    .view(look),
+                )
+                .push(profile(
+                    Key::ActivityCards,
+                    !self.cx.state.activity_cards_hidden,
+                    Cosmetic::MemberActivity,
+                ))
+                .view(look),
+        );
+        parts.extend(
+            self.card(Card::People)
+                .push(profile(
+                    Key::ProfileEffects,
                     cosmetics.effects,
                     Cosmetic::Effects,
-                ),
-                profile(
-                    "Show avatar decorations",
-                    "The pictures around people's avatars.",
+                ))
+                .push(profile(
+                    Key::Decorations,
                     cosmetics.decorations,
                     Cosmetic::Decorations,
-                ),
-                profile(
-                    "Show nameplates",
-                    "The pictures Discord members equip behind their rows in the member list and on your account card.",
+                ))
+                .push(profile(
+                    Key::Nameplates,
                     prefs.nameplates.unwrap_or(true),
                     Cosmetic::Nameplates,
-                ),
-                profile(
-                    "Animate decorations and nameplates",
-                    "They play when pointed at, as in Discord. Off, they hold still.",
+                ))
+                .push(profile(
+                    Key::MovingCosmetics,
                     cosmetics.moving,
                     Cosmetic::Moving,
-                ),
-                profile(
-                    "Show name styles",
-                    "The fonts and colours people give their display names.",
+                ))
+                .push(profile(
+                    Key::NameStyles,
                     cosmetics.name_styles,
                     Cosmetic::NameStyles,
-                ),
-                profile(
-                    "Show server tags",
-                    "The tag and its badge beside people's names.",
+                ))
+                .push(profile(
+                    Key::NameColours,
+                    cosmetics.name_colours,
+                    Cosmetic::NameColours,
+                ))
+                .push(profile(
+                    Key::ServerTags,
                     cosmetics.server_tags,
                     Cosmetic::ServerTags,
-                ),
-                profile(
-                    "Show profile frames",
-                    "The frames some people put around their profile cards.",
+                ))
+                .push(profile(
+                    Key::ProfileFrames,
                     cosmetics.frames,
                     Cosmetic::Frames,
-                ),
-            ]
-            .spacing(12)
-            .into(),
-        ])
+                ))
+                .push(profile(Key::Badges, cosmetics.badges, Cosmetic::Badges))
+                .push(profile(
+                    Key::ProfileBackgrounds,
+                    cosmetics.background,
+                    Cosmetic::Background,
+                ))
+                .push(
+                    self.switch(
+                        Key::CardConnections,
+                        prefs.card_connections,
+                        Some(theme_message(Event::CardConnections(
+                            !prefs.card_connections,
+                        ))),
+                    )
+                    .view(look),
+                )
+                .view(look),
+        );
+        form::sections(parts)
     }
 
-    /// The themes as tiles, as many 150 px or wider across as fit.
-    fn theme_tiles(self) -> Element<'a, Message> {
+    /// How the last theme import or export went, under the title, in the
+    /// danger's ink if it failed.
+    pub(super) fn theme_note(self) -> Option<Element<'a, Message>> {
+        let (note, wrong) = self.s.theme_note.as_ref()?;
+        let theme = self.cx.look.theme;
+        Some(form::note_in(
+            note.as_str(),
+            if *wrong {
+                theme.danger_text
+            } else {
+                theme.muted
+            },
+        ))
+    }
+
+    /// Theme tiles grouped by family in Appearance and shown as a single
+    /// custom grid in Themes.
+    pub(super) fn theme_tiles(self, grouped: bool) -> Element<'a, Message> {
         iced::widget::responsive(move |size| {
             let columns = ((size.width + TILE_GAP) / (TILE + TILE_GAP))
                 .floor()
                 .max(1.0) as usize;
             let width = (size.width - (columns - 1) as f32 * TILE_GAP) / columns as f32;
-            let cards: Vec<(String, String, bool, palette::Theme)> =
-                palette::BUILT_IN
-                    .iter()
-                    .map(|built_in| {
-                        (
-                            built_in.id.to_owned(),
-                            built_in.name.to_owned(),
-                            false,
-                            built_in.theme,
-                        )
-                    })
-                    .chain(
-                        self.cx.themes.custom.iter().map(|custom| {
-                            (custom.id.clone(), custom.name.clone(), true, custom.theme)
-                        }),
-                    )
-                    .collect();
-            let mut rows = column![].spacing(TILE_GAP);
-            for chunk in cards.chunks(columns) {
-                let mut line = row![].spacing(TILE_GAP);
-                for (id, name, custom, palette) in chunk {
-                    line = line.push(self.theme_tile(id, name, *custom, palette, width));
-                }
-                rows = rows.push(line);
+            let card = |custom: &Custom| {
+                self.theme_tile(&custom.id, &custom.name, true, &custom.theme, width)
+            };
+            let custom = self.cx.themes.custom.iter();
+            if !grouped {
+                return Self::tile_rows(custom.map(card), columns)
+                    .unwrap_or_else(|| Space::new().height(0).into());
             }
-            rows.into()
+            let mut custom: Vec<_> = custom
+                .filter(|custom| self.s.theme_filter.includes(&custom.theme))
+                .collect();
+            custom.sort_by_cached_key(|custom| custom.name.to_lowercase());
+            let custom = Self::tile_rows(custom.into_iter().map(card), columns);
+
+            let theme = self.cx.look.theme;
+            let mut groups = column![].spacing(18);
+            for family in palette::BUILT_IN.chunk_by(|a, b| a.family == b.family) {
+                let heading = family[0].family;
+                let cards = family
+                    .iter()
+                    .filter(|built_in| self.s.theme_filter.includes(&built_in.theme))
+                    .map(|built_in| {
+                        let label = built_in
+                            .name
+                            .strip_prefix(heading)
+                            .and_then(|suffix| suffix.strip_prefix(' '))
+                            .unwrap_or(built_in.name);
+                        self.theme_tile(built_in.id, label, false, &built_in.theme, width)
+                    });
+                if let Some(grid) = Self::tile_rows(cards, columns) {
+                    groups = groups.push(form::group([form::heading(theme, heading), grid]));
+                }
+            }
+            if let Some(grid) = custom {
+                groups = groups.push(form::group([form::heading(theme, "Custom themes"), grid]));
+            }
+            groups.into()
         })
         .height(Length::Shrink)
         .into()
+    }
+
+    fn tile_rows(
+        cards: impl Iterator<Item = Element<'a, Message>>,
+        columns: usize,
+    ) -> Option<Element<'a, Message>> {
+        let mut cards = cards.peekable();
+        cards.peek()?;
+        let mut rows = column![].spacing(TILE_GAP);
+        while cards.peek().is_some() {
+            let line = row(cards.by_ref().take(columns)).spacing(TILE_GAP);
+            rows = rows.push(line);
+        }
+        Some(rows.into())
     }
 
     /// A theme to choose: a small window in its colours, its name under it,
@@ -482,27 +1215,33 @@ impl<'a> Page<'a> {
     ) -> Element<'a, Message> {
         let theme = self.cx.look.theme;
         let current = self.cx.themes.chosen_id() == id;
-        let preview = preview(palette, width - 16.0);
-        let mut label = row![
-            text(name.to_owned())
+        let preview_width = width - 16.0;
+        let preview = preview(palette, preview_width);
+        let preview = if current {
+            let accent = theme.accent;
+            let check = container(self.cx.look.glyph(Icon::Check, 14, theme.on_accent))
+                .center_x(22)
+                .center_y(22)
+                .style(move |_| crate::style::rounded(accent, 11));
+            stack![preview, placed(check, preview_width - 28.0, 6.0)].into()
+        } else {
+            preview
+        };
+        let label = container(
+            elide(name.to_owned())
                 .size(14)
                 .font(if current { BOLD } else { MEDIUM })
-                .color(if current { theme.text } else { theme.secondary })
-                .wrapping(text::Wrapping::None)
-                .width(Length::Fill)
-        ]
-        .spacing(6)
+                .color(if current { theme.text } else { theme.secondary }),
+        )
+        .width(preview_width - if custom { 26.0 } else { 0.0 })
+        .padding([0, 2])
         .align_y(Alignment::Center)
         .height(24);
-        if current {
-            label = label.push(self.cx.look.glyph(Icon::Check, 16, theme.accent));
-        }
         let (accent, faint, line, hover) = (theme.accent, theme.faint, theme.line, theme.hover);
-        let face = button(
-            column![preview, container(label).padding([0, 2])]
-                .spacing(6)
-                .padding(8),
-        )
+        let face = button(column![preview, label].spacing(4).padding(iced::Padding {
+            bottom: 4.0,
+            ..iced::Padding::from(8)
+        }))
         .padding(0)
         .width(width)
         .height(TILE_HEIGHT)
@@ -537,123 +1276,106 @@ impl<'a> Page<'a> {
                 theme_message(Event::Edit(id.to_owned())),
             )
             .size(24.0, 14);
-        stack![face, placed(pencil, width - 8.0 - 24.0, 8.0 + 78.0 + 6.0)].into()
+        stack![face, placed(pencil, width - 8.0 - 24.0, 90.0)].into()
     }
 
-    /// The editor: the name with Save and Cancel, what a new theme starts
-    /// from, Dark, each colour's field, and Delete for a saved one.
-    fn editor_view(self, editor: &'a Editor, starts_open: bool) -> Element<'a, Message> {
+    /// The colour editor, for one of the person's themes made of colours
+    /// alone: the creator's bar, then every colour beside Delete.
+    pub(super) fn editor_view(self, editor: &'a Editor) -> Element<'a, Message> {
         let theme = self.cx.look.theme;
-        let mut parts = vec![
-            form::title(theme, "Appearance"),
-            form::group([
-                form::heading(
-                    theme,
-                    if editor.editing.is_some() {
-                        "EDIT THEME"
-                    } else {
-                        "NEW THEME"
-                    },
-                ),
-                row![
-                    form::field(theme, NAME, "Name", &editor.name)
-                        .on_input(|name| theme_message(Event::Name(name)))
-                        .on_submit(theme_message(Event::Save)),
-                    action(
-                        theme,
-                        "Save",
-                        Kind::Primary,
-                        editor.valid().then(|| theme_message(Event::Save))
-                    ),
-                    action(
-                        theme,
-                        "Cancel",
-                        Kind::Plain,
-                        Some(theme_message(Event::Cancel))
-                    )
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into(),
-            ]),
-        ];
-        if editor.editing.is_none() {
-            let names: Vec<String> = palette::starts(&self.cx.themes.custom)
-                .map(|start| start.name.to_owned())
-                .collect();
-            parts.push(form::group([
-                form::heading(theme, "START FROM"),
-                form::dropdown(
-                    names,
-                    Some(editor.start),
-                    starts_open,
-                    Message::Settings(SettingsEvent::Drop(Drop::Start)),
-                    |index| theme_message(Event::Start(index)),
-                )
-                .view(self.cx.look),
-            ]));
-        }
-        parts.push(
-            switch(
-                "Dark",
-                editor.theme.dark,
-                Some(theme_message(Event::Dark(!editor.theme.dark))),
-            )
-            .description("Drop-down lists and scroll bars draw dark to match.")
-            .view(self.cx.look),
+        let starts_open = self.s.open == Some(Drop::Start);
+        let bar = self.editor_bar(
+            &editor.name,
+            |name| theme_message(Event::Name(name)),
+            None,
+            editor.editing.is_some(),
+            editor.valid().then(|| theme_message(Event::Save)),
+            theme_message(Event::Cancel),
         );
-        let colours = iced::widget::responsive(move |size| {
-            let columns = if size.width >= TWO_COLUMNS { 2 } else { 1 };
-            let per = editor.fields.len().div_ceil(columns);
-            let mut line = row![].spacing(COLOUR_GAP);
-            for column_index in 0..columns {
-                let mut cells = column![];
-                for index in column_index * per..((column_index + 1) * per).min(editor.fields.len())
-                {
-                    let (name, hex, wrong) = &editor.fields[index];
-                    let shown = editor.theme.colour(index).map_or(Color::TRANSPARENT, color);
-                    cells = cells.push(form::colour_row(
-                        theme,
-                        name,
-                        shown,
-                        hex,
-                        *wrong,
-                        move |text| theme_message(Event::Colour(index, text)),
-                    ));
-                }
-                line = line.push(container(cells).width(Length::FillPortion(1)));
+        let controls = move |_: f32| -> Element<'a, Message> {
+            let mut parts = Vec::new();
+            parts.extend(self.theme_note());
+            if editor.editing.is_none() {
+                let names: Vec<String> = palette::starts(&self.cx.themes.custom)
+                    .map(|start| start.name.to_owned())
+                    .collect();
+                parts.push(form::group([
+                    form::heading(theme, "START FROM"),
+                    form::dropdown(
+                        names,
+                        Some(editor.start),
+                        starts_open,
+                        crate::app::settings(SettingsEvent::Drop(Drop::Start)),
+                        |index| theme_message(Event::Start(index)),
+                    )
+                    .view(self.cx.look),
+                ]));
             }
-            line.into()
-        })
-        .height(Length::Shrink);
-        parts.push(form::group([
-            form::heading(theme, "COLOURS"),
-            form::note(
-                theme,
-                "Each as #rgb, #rrggbb or #rrggbbaa. The window shows a change as you type it.",
-            ),
-            colours.into(),
-        ]));
-        if editor.editing.is_some() {
-            parts.push(form::buttons([action(
-                theme,
-                if editor.confirming {
-                    "Delete it for good"
-                } else {
-                    "Delete theme"
-                },
-                Kind::Danger,
-                Some(theme_message(Event::Delete)),
-            )
-            .small()
-            .icon(
-                self.cx
-                    .look
-                    .icon(Icon::Trash, 16, crate::theme::rgb(theme.on_danger)),
-            )
-            .into()]));
-        }
-        form::page(parts)
+            parts.push(
+                switch(
+                    "Dark",
+                    editor.theme.dark,
+                    Some(theme_message(Event::Dark(!editor.theme.dark))),
+                )
+                .description("Drop-down lists and scroll bars draw dark to match.")
+                .view(self.cx.look),
+            );
+            parts.push(form::group([
+                form::heading(theme, "EVERY COLOUR"),
+                form::note(
+                    theme,
+                    "Each as #rgb, #rrggbb or #rrggbbaa, or picked from its swatch. The window shows a change as you make it.",
+                ),
+                picker_colour_rows(theme, editor),
+            ]));
+            column(parts).spacing(24).into()
+        };
+        let aside = move |_: f32| -> Element<'a, Message> {
+            // Greyed with the label while a field holds no colour.
+            let ink = crate::theme::rgb(if editor.valid() {
+                theme.text
+            } else {
+                theme.faint
+            });
+            let share = |label, event: fn() -> Event, icon| {
+                action(
+                    theme,
+                    label,
+                    Kind::Plain,
+                    editor.valid().then(|| theme_message(event())),
+                )
+                .small()
+                .icon(self.cx.look.icon(icon, 16, ink))
+            };
+            let copy = share("Copy", || Event::Copy, Icon::Copy);
+            let export = share("Export", || Event::Export, Icon::Download);
+            if editor.editing.is_none() {
+                return row![copy, export].spacing(8).into();
+            }
+            row![
+                copy,
+                export,
+                action(
+                    theme,
+                    if editor.confirming {
+                        "Delete it for good"
+                    } else {
+                        "Delete theme"
+                    },
+                    Kind::Danger,
+                    Some(theme_message(Event::Delete)),
+                )
+                .small()
+                .icon(self.cx.look.icon(
+                    Icon::Trash,
+                    16,
+                    crate::theme::rgb(theme.on_danger)
+                ),)
+            ]
+            .spacing(8)
+            .into()
+        };
+        self.editor_frame(bar, None, controls, aside)
     }
 }
 
@@ -753,21 +1475,315 @@ fn preview<'a>(palette: &palette::Theme, width: f32) -> Element<'a, Message> {
 }
 
 impl<'a> Page<'a> {
-    /// Appearance's "Use the system title bar", where Yapfast can draw its
-    /// own: the desktop's way until it's chosen.
-    pub(super) fn title_bar_switch(self) -> Element<'a, Message> {
-        if !crate::window_bar::offered() {
-            return Space::new().into();
+    /// Appearance's Submenus: a row's submenu opens beside the menu (the
+    /// default) or folds down inside it, and whether folding slides.
+    fn menus(self) -> Option<Element<'a, Message>> {
+        let look = self.cx.look;
+        let layout = self.cx.layout;
+        let set = |pref: super::pages::Pref| Message::Settings(Box::new(SettingsEvent::Pref(pref)));
+        let folds = crate::menus::folds(layout);
+        let mut card = self.card(Card::Menus).push(
+            self.row(Key::Submenus)
+                .end(self.end_dropdown(
+                    Drop::Submenus,
+                    &["Open beside", "Fold down"],
+                    usize::from(folds),
+                    move |index| set(super::pages::Pref::SubmenusBeside(index == 0)),
+                ))
+                .view(look),
+        );
+        if folds {
+            let on = layout.submenus_slide.unwrap_or(true);
+            card = card.push(
+                self.switch(
+                    Key::SubmenusSlide,
+                    on,
+                    Some(set(super::pages::Pref::SubmenusSlide(!on))),
+                )
+                .view(look),
+            );
         }
+        card.view(look)
+    }
+
+    /// Appearance's "Use the system title bar", where Yapfast can draw its
+    /// own: the desktop's way until it's chosen; then "Show Discord's bar
+    /// under it" under the desktop's, or "Show Discord's bar in it" in
+    /// Yapfast's own.
+    pub(super) fn title_bar_card(self) -> Option<Element<'a, Message>> {
+        if !crate::window_bar::offered() {
+            return None;
+        }
+        let look = self.cx.look;
         let system = !self.cx.own_title_bar;
-        switch(
-            "Use the system title bar",
-            system,
-            Some(Message::Settings(SettingsEvent::Pref(
-                super::pages::Pref::SystemTitleBar(!system),
-            ))),
+        // Discord's own bar may go in either, for the room it takes or the
+        // two bars it makes; its Inbox and Help move to the channel's
+        // header.
+        let discord_bar = self.cx.layout.discord_bar.unwrap_or(true);
+        let (label, off) = if system {
+            (
+                "Show Discord's bar under it",
+                "Off, the desktop's title bar alone, and the Inbox and Help in the channel's header.",
+            )
+        } else {
+            (
+                "Show Discord's bar in it",
+                "Off, a slim bar keeps only the window's buttons, and the Inbox and Help go to the channel's header.",
+            )
+        };
+        let entry = Key::DiscordBar.entry();
+        let found = self.s.found == Some(super::Found::Setting(Key::DiscordBar));
+        let bar = form::setting(label)
+            .hint(entry.hint)
+            .more(
+                off,
+                self.s.more == Some(Key::DiscordBar),
+                crate::app::settings(SettingsEvent::More(Key::DiscordBar)),
+            )
+            .found(found)
+            .switch(
+                look.theme,
+                discord_bar,
+                Some(crate::app::settings(SettingsEvent::Pref(
+                    super::pages::Pref::DiscordBar(!discord_bar),
+                ))),
+            );
+        let bar = if found { bar.id(super::FOUND) } else { bar };
+        self.card(Card::TitleBar)
+            .push(
+                self.switch(
+                    Key::SystemTitleBar,
+                    system,
+                    Some(crate::app::settings(SettingsEvent::Pref(
+                        super::pages::Pref::SystemTitleBar(!system),
+                    ))),
+                )
+                .view(look),
+            )
+            .push(bar.view(look))
+            .view(look)
+    }
+}
+
+impl<'a> Page<'a> {
+    /// SEE-THROUGH WINDOW: how much of the desktop shows through, and
+    /// whether it's blurred or frosted.
+    pub(super) fn see_through_card(self) -> Option<Element<'a, Message>> {
+        use super::pages::{Pref, See};
+        use crate::see_through::{Backdrop, Look};
+        let theme = self.cx.look.theme;
+        let see = self.cx.layout.see_through;
+        let message =
+            |change: See| crate::app::settings(SettingsEvent::Pref(Pref::SeeThrough(change)));
+        let card = self.card(Card::SeeThrough);
+        let rests = if !crate::see_through::AVAILABLE {
+            Some("The window can't be see-through on Windows yet.")
+        } else if !crate::renderer::gpu() {
+            Some(
+                "The window can be see-through only while the GPU draws it. Turn on GPU rendering in Advanced.",
+            )
+        } else {
+            None
+        };
+        if rests.is_some() {
+            return card
+                .push(self.row(Key::SeeThrough).off(rests).view(self.cx.look))
+                .view(self.cx.look);
+        }
+        let mut rows: Vec<Element<'a, Message>> = Vec::new();
+        // The theme's look, or the person's own on every theme.
+        rows.push(controls::choices(
+            theme,
+            &["Follow the theme", "My own"],
+            usize::from(!see.follow_theme),
+            move |index| message(See::Follow(index == 0)),
+        ));
+        let themed = self
+            .cx
+            .themes
+            .window(&theme.id)
+            .filter(|_| see.follow_theme);
+        if let Some(window) = themed {
+            let look = match window.look {
+                Look::Clear => "clear",
+                Look::Blurred => "blurred",
+                Look::Frosted => "frosted glass",
+            };
+            rows.push(form::note(
+                theme,
+                if window.amount == 0 {
+                    "This theme keeps the window solid. Choose My own to set your own.".to_owned()
+                } else {
+                    format!(
+                        "This theme makes the window {}% see-through, {look}. Choose My own to set your own.",
+                        window.amount
+                    )
+                },
+            ));
+            return self.see_through_rows(card, rows);
+        }
+        if see.follow_theme {
+            rows.push(form::note(
+                theme,
+                "This theme doesn't set a window look, so yours shows.",
+            ));
+        }
+        rows.push(
+            controls::slider("See-through", u32::from(see.amount), 100, move |at| {
+                message(See::Amount(at as u8))
+            })
+            .shown(format!("{}%", see.amount))
+            .on_release(message(See::Let))
+            .view(theme),
+        );
+        rows.push(form::note(
+            theme,
+            "How much of your desktop shows through the window's background. Text, menus and popouts stay solid. 0% is the solid window.",
+        ));
+        if see.amount == 0 {
+            return self.see_through_rows(card, rows);
+        }
+        let look = Look::ALL.iter().position(|&at| at == see.look).unwrap_or(0);
+        rows.push(controls::choices(
+            theme,
+            &["Clear", "Blurred", "Frosted glass"],
+            look,
+            move |index| message(See::Look(index)),
+        ));
+        if see.look.blurs() {
+            match crate::see_through::blur_supported() {
+                Some(false) => rows.push(form::note(
+                    theme,
+                    "Your system doesn't support blur behind windows, so this is tint only.",
+                )),
+                Some(true) | None => rows.push(form::note(
+                    theme,
+                    "Your system blurs what's behind the window, as strongly as it blurs its own.",
+                )),
+            }
+        }
+        if cfg!(windows) && see.look.blurs() {
+            let backdrop = Backdrop::ALL
+                .iter()
+                .position(|&at| at == see.backdrop)
+                .unwrap_or(0);
+            rows.push(form::heading(theme, "BLUR"));
+            rows.push(controls::choices(
+                theme,
+                &["Acrylic (strong)", "Mica (light)", "Mica Alt"],
+                backdrop,
+                move |index| message(See::Backdrop(index)),
+            ));
+        }
+        if see.look == Look::Frosted {
+            rows.push(
+                controls::slider("Frost", u32::from(see.tint), 100, move |at| {
+                    message(See::Tint(at as u8))
+                })
+                .shown(format!("{}%", see.tint))
+                .on_release(message(See::Let))
+                .view(theme),
+            );
+            rows.push(form::note(theme, "The frost's light wash over the blur."));
+            rows.push(
+                switch(
+                    "Glass edges",
+                    see.edges,
+                    Some(message(See::Edges(!see.edges))),
+                )
+                .description("A light line along the top and left, and a soft shadow inside the edges, as themes' glass has.")
+                .view(self.cx.look),
+            );
+            rows.push(
+                switch("Grain", see.grain, Some(message(See::Grain(!see.grain))))
+                    .description("Fine noise in the frost, as on frosted glass.")
+                    .view(self.cx.look),
+            );
+            rows.push(
+                switch(
+                    "Frost each pane",
+                    see.each_pane,
+                    Some(message(See::EachPane(!see.each_pane))),
+                )
+                .description("The server list and channels, and the conversation, are each their own sheet of glass. Off, the whole window is one.")
+                .view(self.cx.look),
+            );
+        }
+        self.see_through_rows(card, rows)
+    }
+
+    /// The see-through settings in their card, under the setting's own
+    /// row, which a search leads to.
+    fn see_through_rows(
+        self,
+        card: form::Section<'a, Message>,
+        rows: Vec<Element<'a, Message>>,
+    ) -> Option<Element<'a, Message>> {
+        card.push(
+            self.row(Key::SeeThrough)
+                .below(column(rows).spacing(form::GAP))
+                .view(self.cx.look),
         )
-        .description("Your desktop draws the window's title bar and buttons, as on its other windows. Off, Yapfast draws its own.")
         .view(self.cx.look)
     }
+}
+
+/// The editor's colour rows: `colour_rows` with each swatch opening a colour
+/// picker under it.
+fn picker_colour_rows<'a>(
+    theme: &'a crate::theme::Theme,
+    editor: &'a Editor,
+) -> Element<'a, Message> {
+    iced::widget::responsive(move |size| {
+        let columns = if size.width >= super::theme_creator::TWO_COLUMNS {
+            2
+        } else {
+            1
+        };
+        let per = editor.fields.len().div_ceil(columns);
+        let mut line = row![].spacing(super::theme_creator::COLOUR_GAP);
+        for column_index in 0..columns {
+            let mut cells = column![];
+            for index in column_index * per..((column_index + 1) * per).min(editor.fields.len()) {
+                let (name, hex, wrong) = &editor.fields[index];
+                let shown = editor.colour(index).map_or(Color::TRANSPARENT, color);
+                let open = editor.picker == Some(index);
+                let card = open.then(|| {
+                    let mut code = form::field(theme, COLOUR_CODE, "#rrggbb", hex)
+                        .on_input(move |text| theme_message(Event::Colour(index, text)))
+                        .on_submit(theme_message(Event::Picker(None)));
+                    if *wrong {
+                        code = code.style(controls::field_style(
+                            theme,
+                            Color {
+                                a: 0.16,
+                                ..theme.danger
+                            },
+                            true,
+                        ));
+                    }
+                    form::colour_card(
+                        theme,
+                        ColourPad::new(editor.hsv, |hsv| theme_message(Event::Hsv(hsv))),
+                        code,
+                    )
+                });
+                cells = cells.push(
+                    form::colour_row(theme, name, shown, hex, *wrong, move |text| {
+                        theme_message(Event::Colour(index, text))
+                    })
+                    .picker(
+                        open,
+                        theme_message(Event::Picker(Some(index))),
+                        card,
+                        theme_message(Event::Picker(None)),
+                    ),
+                );
+            }
+            line = line.push(container(cells).width(Length::FillPortion(1)));
+        }
+        line.into()
+    })
+    .height(Length::Shrink)
+    .into()
 }

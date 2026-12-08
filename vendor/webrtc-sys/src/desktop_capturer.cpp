@@ -17,6 +17,9 @@
 #include "livekit/desktop_capturer.h"
 
 #include "modules/desktop_capture/desktop_capture_options.h"
+#if defined(_WIN64) || defined(WEBRTC_USE_X11)
+#include "modules/desktop_capture/desktop_and_cursor_composer.h"
+#endif
 
 using SourceList = webrtc::DesktopCapturer::SourceList;
 
@@ -26,6 +29,16 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
     DesktopCapturerOptions options) {
   webrtc::DesktopCaptureOptions webrtc_options =
       webrtc::DesktopCaptureOptions::CreateDefault();
+#if defined(_WIN64)
+  const bool compose_cursor =
+      options.include_cursor && options.source_type == SourceType::Screen;
+#elif defined(WEBRTC_USE_X11)
+  // X11 supplies the cursor separately from the captured pixels.
+  const bool compose_cursor =
+      options.include_cursor && !webrtc::DesktopCapturer::IsRunningUnderWayland();
+#else
+  const bool compose_cursor = false;
+#endif
 #if defined(WEBRTC_MAC) && !defined(WEBRTC_IOS)
   webrtc_options.set_allow_sck_capturer(true);
   webrtc_options.set_allow_sck_system_picker(options.allow_sck_system_picker);
@@ -49,9 +62,7 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
   webrtc_options.set_allow_pipewire(true);
 #endif /* WEBRTC_USE_PIPEWIRE */
 
-  // prefer_cursor_embedded indicate that the capturer should try to include the
-  // cursor in the frame
-  webrtc_options.set_prefer_cursor_embedded(options.include_cursor);
+  webrtc_options.set_prefer_cursor_embedded(options.include_cursor && !compose_cursor);
 
   std::unique_ptr<webrtc::DesktopCapturer> capturer = nullptr;
   switch (options.source_type) {
@@ -71,6 +82,12 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
   if (!capturer) {
     return nullptr;
   }
+#if defined(_WIN64) || defined(WEBRTC_USE_X11)
+  if (compose_cursor) {
+    capturer = std::make_unique<webrtc::DesktopAndCursorComposer>(
+        std::move(capturer), webrtc_options);
+  }
+#endif
   return std::make_unique<DesktopCapturer>(std::move(capturer));
 }
 

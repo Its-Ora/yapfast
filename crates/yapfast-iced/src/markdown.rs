@@ -1,12 +1,13 @@
 //! Message Markdown as Discord's client lays it out, for the timeline and
 //! the header's topic: the core's blocks (headings, subtext, quotes, fenced
 //! code) apart, and in each the inline styles as runs: bold, italic,
-//! strikethrough, inline code, links, mentions in their colour, and
-//! spoilers covered until clicked.
+//! underline, strikethrough, inline code, links, mentions in their colour,
+//! and spoilers covered until clicked.
 //!
 //! Discord's rules, not CommonMark's, where they differ: every line break
 //! and blank line shows, and what CommonMark would make a heading, a rule
-//! or indented code beyond Discord's shows as typed. `__text__` is bold.
+//! or indented code beyond Discord's shows as typed. `__text__` is
+//! underlined, as Discord's `u` rule has it, where CommonMark makes it bold.
 //! Custom emoji ([`with_emoji`]) take the room of their picture in the
 //! text, which is drawn there.
 
@@ -39,6 +40,7 @@ pub struct Run {
     pub text: String,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub strike: bool,
     pub code: bool,
     /// Where a click goes: a web address, a mention's target, a spoiler.
@@ -50,6 +52,8 @@ pub struct Run {
     /// A custom emoji: the address of its picture, and its `:name:`. Its
     /// text is [`EMOJI_MARK`], which keeps its picture's room.
     pub emoji: Option<(String, String)>,
+    /// A word a search found, which its result highlights.
+    pub highlight: bool,
 }
 
 /// Whether a coloured link is a mention drawn on a pill: a person's, a
@@ -60,22 +64,116 @@ fn pilled(link: &str) -> bool {
         || link == "yapfast:everyone"
 }
 
+/// What a search's found words are marked with in its results. The
+/// client's colour is in a stylesheet Yapfast hasn't read, so this is a
+/// warm marker of its own.
+pub const SEARCH_HIGHLIGHT: Color = Color::from_rgba(0.98, 0.66, 0.1, 0.32);
+
+/// Marks the words `words` found in `body`, as a search's results do:
+/// everywhere but in code blocks, custom emoji and covered spoilers.
+pub fn highlight(body: &mut Body, words: &yapfast_core::search_words::Words) {
+    if words.is_empty() {
+        return;
+    }
+    for part in &mut body.parts {
+        if part.shape == Shape::Code {
+            continue;
+        }
+        let mut runs = Vec::with_capacity(part.runs.len());
+        for run in std::mem::take(&mut part.runs) {
+            let marks = if run.emoji.is_some() || run.hidden {
+                Vec::new()
+            } else {
+                words.marks(&run.text)
+            };
+            if marks.is_empty() {
+                runs.push(run);
+                continue;
+            }
+            let mut at = 0;
+            for mark in marks {
+                if mark.start > at {
+                    runs.push(Run {
+                        text: run.text[at..mark.start].to_owned(),
+                        ..run.clone()
+                    });
+                }
+                runs.push(Run {
+                    text: run.text[mark.clone()].to_owned(),
+                    highlight: true,
+                    ..run.clone()
+                });
+                at = mark.end;
+            }
+            if at < run.text.len() {
+                runs.push(Run {
+                    text: run.text[at..].to_owned(),
+                    ..run
+                });
+            }
+        }
+        part.runs = runs;
+    }
+}
+
 /// What stands in a custom emoji's place in text: a space an em wide, its
 /// span sized to the picture.
 pub const EMOJI_MARK: char = '\u{2003}';
+const EMOJI_MARK_STR: &str = "\u{2003}";
 /// A custom emoji's picture against its text's size, as Discord's 22 px in
 /// 16 px text.
 pub const EMOJI_SCALE: f32 = 1.375;
+
+/// One piece of text: literal text, or a custom emoji found by its `:name:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlinePart<'a> {
+    Text(&'a str),
+    Emoji(&'a yapfast_core::chat::CustomEmoji),
+}
+
+/// Splits `text` into literal text and the custom `emoji` named in it, the
+/// earliest name again and again.
+pub fn split_emoji<'a>(
+    text: &'a str,
+    emoji: &'a [yapfast_core::chat::CustomEmoji],
+) -> Vec<InlinePart<'a>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if emoji.is_empty() {
+        return vec![InlinePart::Text(text)];
+    }
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((at, found)) = emoji
+        .iter()
+        .filter(|each| !each.text.is_empty())
+        .filter_map(|each| rest.find(&each.text).map(|at| (at, each)))
+        .min_by_key(|(at, _)| *at)
+    {
+        if at > 0 {
+            parts.push(InlinePart::Text(&rest[..at]));
+        }
+        parts.push(InlinePart::Emoji(found));
+        rest = &rest[at + found.text.len()..];
+    }
+    if !rest.is_empty() {
+        parts.push(InlinePart::Text(rest));
+    }
+    parts
+}
 
 impl Run {
     fn same_style(&self, other: &Run) -> bool {
         self.bold == other.bold
             && self.italic == other.italic
+            && self.underline == other.underline
             && self.strike == other.strike
             && self.code == other.code
             && self.link == other.link
             && self.color == other.color
             && self.hidden == other.hidden
+            && self.highlight == other.highlight
             && self.emoji.is_none()
             && other.emoji.is_none()
     }
@@ -228,31 +326,22 @@ pub fn with_emoji(body: &mut Body, emoji: &[yapfast_core::chat::CustomEmoji]) {
                 runs.push(run);
                 continue;
             }
-            let mut rest = run.text.as_str();
-            // The earliest emoji name in what's left, again and again.
-            while let Some((at, found)) = emoji
-                .iter()
-                .filter(|each| !each.text.is_empty())
-                .filter_map(|each| rest.find(&each.text).map(|at| (at, each)))
-                .min_by_key(|(at, _)| *at)
-            {
-                if at > 0 {
-                    runs.push(Run {
-                        text: rest[..at].to_owned(),
-                        ..run.clone()
-                    });
-                }
-                runs.push(Run {
-                    text: EMOJI_MARK.to_string(),
-                    emoji: Some((found.picture.clone(), found.text.clone())),
-                    ..run.clone()
-                });
-                rest = &rest[at + found.text.len()..];
+            let parts = split_emoji(&run.text, emoji);
+            if let [InlinePart::Text(_)] = parts[..] {
+                runs.push(run);
+                continue;
             }
-            if !rest.is_empty() {
-                runs.push(Run {
-                    text: rest.to_owned(),
-                    ..run
+            for part in parts {
+                runs.push(match part {
+                    InlinePart::Text(text) => Run {
+                        text: text.to_owned(),
+                        ..run.clone()
+                    },
+                    InlinePart::Emoji(found) => Run {
+                        text: EMOJI_MARK.to_string(),
+                        emoji: Some((found.picture.clone(), found.text.clone())),
+                        ..run.clone()
+                    },
                 });
             }
         }
@@ -338,7 +427,7 @@ fn emoji_at(text: &str) -> usize {
     text.char_indices()
         .map(|(index, character)| index + character.len_utf8())
         .take(12)
-        .filter(|&end| emojis::get(&text[..end]).is_some())
+        .filter(|&end| yapfast_core::emoji::unicode_glyph(&text[..end]).is_some())
         .last()
         .unwrap_or(0)
 }
@@ -357,7 +446,15 @@ fn shortcode_at(text: &str) -> Option<(usize, &'static str)> {
     if !shaped {
         return None;
     }
-    emojis::get_by_shortcode(name).map(|emoji| (end + 2, emoji.as_str()))
+    yapfast_core::emoji::glyph_by_shortcode(name).map(|glyph| (end + 2, glyph))
+}
+
+#[test]
+fn standalone_regional_indicators_are_recognized_alongside_flags() {
+    assert_eq!(emoji_at("🇫 text"), "🇫".len());
+    assert_eq!(emoji_at("🇫🇷 text"), "🇫🇷".len());
+    let shortcode = ":regional_indicator_f:";
+    assert_eq!(shortcode_at(shortcode), Some((shortcode.len(), "🇫")));
 }
 
 /// Text without Markdown, as typed, its web addresses linked.
@@ -382,7 +479,7 @@ pub fn plain(text: &str) -> Body {
 /// what it tells of, a pin's with links to the message and to the pinned
 /// messages; then when, which shows in `muted`.
 pub fn notice(message: &ChatMessage, notice: &Notice, text: u32, muted: u32) -> Body {
-    use crate::links::{AUTHOR_LINK, JUMP_LINK, PINS_LINK};
+    use crate::links::{AUTHOR_LINK, EDIT_GROUP_LINK, JUMP_LINK, PINS_LINK};
     let strong = |words: &str, rgb: u32, link: Option<&str>| {
         let words = format!("**{}**", links::escape_markdown(words));
         let words = match link {
@@ -406,6 +503,45 @@ pub fn notice(message: &ChatMessage, notice: &Notice, text: u32, muted: u32) -> 
                 strong("a message", text, jump.as_deref()),
                 strong("pinned messages", text, Some(PINS_LINK)),
             )
+        }
+        NoticeKind::RecipientAdd { target, group } => {
+            let place = if *group { "group" } else { "thread" };
+            match target {
+                Some((id, name)) => {
+                    let link = format!("{AUTHOR_LINK}{id}");
+                    format!(" added {} to the {place}.", strong(name, text, Some(&link)))
+                }
+                None => format!(" added someone to the {place}."),
+            }
+        }
+        NoticeKind::RecipientRemove { target, group } => {
+            let place = if *group { "group" } else { "thread" };
+            match target {
+                Some((id, name)) => {
+                    let link = format!("{AUTHOR_LINK}{id}");
+                    format!(
+                        " removed {} from the {place}.",
+                        strong(name, text, Some(&link))
+                    )
+                }
+                None => format!(" left the {place}."),
+            }
+        }
+        // As Discord's client words it: only a group's has a full stop
+        // and Edit Group.
+        NoticeKind::ChannelNameChange { name, group, post } => match (*group, *post) {
+            (true, _) if name.is_empty() => {
+                format!(" removed the custom group name. [Edit Group](<{EDIT_GROUP_LINK}>)")
+            }
+            (true, _) => format!(
+                " changed the group name: {}. [Edit Group](<{EDIT_GROUP_LINK}>)",
+                strong(name, text, None)
+            ),
+            (false, true) => format!(" changed the post title: {}", strong(name, text, None)),
+            (false, false) => format!(" changed the channel name: {}", strong(name, text, None)),
+        },
+        NoticeKind::ChannelIconChange => {
+            format!(" changed the group icon. [Edit Group](<{EDIT_GROUP_LINK}>)")
         }
         // A possessive follows the name without a space.
         _ if notice.text.starts_with('\'') => links::escape_markdown(&notice.text),
@@ -469,6 +605,7 @@ fn spacing(blocks: &[Block], index: usize) -> (f32, f32) {
 struct Style {
     bold: u8,
     italic: u8,
+    underline: u8,
     strike: u8,
     links: Vec<String>,
     colors: Vec<u32>,
@@ -495,6 +632,7 @@ fn inline(markdown: &str) -> Vec<Run> {
             text: String::new(),
             bold: style.bold > 0,
             italic: style.italic > 0,
+            underline: style.underline > 0,
             strike: style.strike > 0,
             code,
             hidden: link
@@ -503,6 +641,7 @@ fn inline(markdown: &str) -> Vec<Run> {
             link,
             color: style.colors.last().copied(),
             emoji: None,
+            highlight: false,
         };
         match runs.last_mut() {
             Some(last) if last.same_style(&run) => last.text.push_str(text),
@@ -538,6 +677,18 @@ fn inline(markdown: &str) -> Vec<Run> {
             }
         }
         match event {
+            Event::Start(Tag::Heading { .. })
+                if setext_underline(&markdown[range.clone()]).is_some() =>
+            {
+                breaks(&mut runs, ended.take(), range.start);
+            }
+            Event::End(TagEnd::Heading(_))
+                if let Some(underline) = setext_underline(&markdown[range.clone()]) =>
+            {
+                push(&mut runs, &Style::default(), "\n", false);
+                push(&mut runs, &Style::default(), underline, false);
+                ended = Some(end(&range));
+            }
             Event::Start(
                 Tag::Heading { .. }
                 | Tag::CodeBlock(_)
@@ -588,6 +739,14 @@ fn inline(markdown: &str) -> Vec<Run> {
             Event::End(TagEnd::Item) => {
                 ended = Some(end(&range));
             }
+            // `__text__` is Discord's underline; CommonMark reads it as
+            // strong, so the delimiter tells them apart.
+            Event::Start(Tag::Strong) if markdown[range.start..].starts_with("__") => {
+                style.underline += 1;
+            }
+            Event::End(TagEnd::Strong) if markdown[range.start..].starts_with("__") => {
+                style.underline = style.underline.saturating_sub(1);
+            }
             Event::Start(Tag::Strong) => style.bold += 1,
             Event::End(TagEnd::Strong) => style.bold = style.bold.saturating_sub(1),
             Event::Start(Tag::Emphasis) => style.italic += 1,
@@ -603,7 +762,16 @@ fn inline(markdown: &str) -> Vec<Run> {
                 push(&mut runs, &style, &markdown[range.clone()], false);
                 typed = Some(range);
             }
-            Event::Text(text) => push(&mut runs, &style, &text, false),
+            Event::Text(text) => {
+                // Discord's `emoticon` rule keeps the shrug's backslash,
+                // which CommonMark takes as an escape.
+                if markdown[..range.start].ends_with(SHRUG_ESCAPED)
+                    && markdown[range.start..].starts_with(SHRUG_REST)
+                {
+                    push(&mut runs, &style, "\\", false);
+                }
+                push(&mut runs, &style, &text, false);
+            }
             Event::Code(code) => push(&mut runs, &style, &code, true),
             Event::SoftBreak | Event::HardBreak => push(&mut runs, &style, "\n", false),
             Event::InlineHtml(html) | Event::Html(html) => {
@@ -619,6 +787,19 @@ fn inline(markdown: &str) -> Vec<Run> {
         }
     }
     runs
+}
+
+/// The shrug, `¯\_(ツ)_/¯`, either side of its backslash, which Discord keeps.
+const SHRUG_ESCAPED: &str = "\u{af}\\";
+const SHRUG_REST: &str = "_(\u{30c4})_/\u{af}";
+
+// Discord leaves Setext underlines visible and still styles the text above them.
+fn setext_underline(heading: &str) -> Option<&str> {
+    let (_, last) = heading.trim_end_matches('\n').rsplit_once('\n')?;
+    let line = last.trim();
+    (!line.is_empty()
+        && (line.bytes().all(|byte| byte == b'-') || line.bytes().all(|byte| byte == b'=')))
+    .then_some(last)
 }
 
 /// The colour of a `<font color="#rrggbb">` tag.
@@ -668,25 +849,45 @@ impl<'c> crate::ctx::Ctx<'c> {
     /// its cover.
     pub fn run_span<'a>(self, run: &'a Run, ink: Color) -> Span<'a, &'a str, Font> {
         let theme = self.look.theme;
-        let font = if run.code {
-            Font::MONOSPACE
+        let (role, font) = if run.code {
+            ("code", Font::MONOSPACE)
         } else {
-            Font {
-                style: if run.italic {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
+            (
+                "body",
+                Font {
+                    style: if run.italic {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    },
+                    ..if run.bold { BOLD } else { REGULAR }
                 },
-                ..if run.bold { BOLD } else { REGULAR }
-            }
+            )
         };
-        let mut piece = span(run.text.as_str()).font(font).strikethrough(run.strike);
+        let mut themed = theme.font(role, font);
+        // A theme's body weight is the plain run's; a bold run stays at
+        // least bold over it, as Slint's bold runs do.
+        if run.bold
+            && !run.code
+            && !matches!(
+                themed.weight,
+                iced::font::Weight::Bold
+                    | iced::font::Weight::ExtraBold
+                    | iced::font::Weight::Black
+            )
+        {
+            themed.weight = BOLD.weight;
+        }
+        let mut piece = span(run.text.as_str())
+            .font(themed)
+            .underline(run.underline)
+            .strikethrough(run.strike);
         if let Some(link) = run.link.as_deref() {
             piece = piece.link(link);
         }
         if run.hidden {
             return piece
-                .color(theme.sunken)
+                .color(Color::TRANSPARENT)
                 .background(theme.sunken)
                 .border(crate::style::round(3));
         }
@@ -698,7 +899,7 @@ impl<'c> crate::ctx::Ctx<'c> {
             // links and time) shows in the colour alone.
             if run.link.as_deref().is_some_and(pilled) {
                 piece = piece
-                    .background(Color { a: 0.16, ..color })
+                    .background(theme.token_colour("mention-chip", Color { a: 0.16, ..color }))
                     .border(crate::style::round(4))
                     .padding(Padding {
                         top: -1.5,
@@ -714,9 +915,14 @@ impl<'c> crate::ctx::Ctx<'c> {
         }
         if run.code {
             piece = piece
-                .background(theme.panel)
-                .border(crate::style::round(3))
+                .background(theme.token_colour("code", theme.wash(0.07)))
+                .border(crate::style::edge(theme.wash(0.22), 3))
                 .padding(Padding::from([0, 2]));
+        }
+        if run.highlight {
+            piece = piece
+                .background(SEARCH_HIGHLIGHT)
+                .border(crate::style::round(2));
         }
         piece
     }
@@ -733,20 +939,28 @@ impl<'c> crate::ctx::Ctx<'c> {
         look: Look,
     ) -> Element<'c, Message> {
         let theme = self.look.theme;
-        let mut parts = column![].width(Length::Fill);
         // Animated custom emoji play in a message's text in the timeline or
         // the thread beside it; elsewhere (a bio, a topic, a search's
         // results) they show their still.
         let plays = self.lanes.row_look(row).is_some();
+        // In a theme's bubbles the words take only their own width, so the
+        // bubble hugs them.
+        let hugs = plays
+            && self
+                .themes
+                .package_layout(&theme.id)
+                .and_then(|layout| layout.messages)
+                == Some(yapfast_core::themes::layout::MessageStyle::Bubbles);
+        let mut parts = column![].width(if hugs { Length::Shrink } else { Length::Fill });
         for (index, part) in body.parts.iter().enumerate() {
             let number = first.saturating_add(
                 crate::piece::PartNo::try_from(index).unwrap_or(crate::piece::PartNo::MAX),
             );
             let ratio = look.line_height / look.size;
             let (size, ink) = match part.shape {
-                Shape::Heading(1) => (look.size * 1.5, theme.text),
-                Shape::Heading(2) => (look.size * 1.25, theme.text),
-                Shape::Heading(_) => (look.size, theme.text),
+                Shape::Heading(1) => (theme.type_size("headings", look.size * 1.5), theme.text),
+                Shape::Heading(2) => (theme.type_size("headings", look.size * 1.25), theme.text),
+                Shape::Heading(_) => (theme.type_size("headings", look.size), theme.text),
                 Shape::Subtext => (look.size * 0.875, theme.secondary),
                 Shape::Code => (look.size * 0.875, theme.text),
                 Shape::Text if part.quoted => (look.size, theme.secondary),
@@ -776,12 +990,19 @@ impl<'c> crate::ctx::Ctx<'c> {
                         return span.size(side);
                     }
                     match part.shape {
-                        Shape::Heading(_) => span.font(BOLD),
-                        Shape::Code => span.background(Color::TRANSPARENT),
+                        Shape::Heading(_) => span.font(theme.font("headings", BOLD)),
+                        Shape::Code => span
+                            .background(Color::TRANSPARENT)
+                            .border(iced::Border::default()),
                         _ => span,
                     }
                 })
                 .collect();
+            let light_role = if matches!(part.shape, Shape::Heading(_)) {
+                yapfast_core::themes::package::art::TextRole::Headings
+            } else {
+                yapfast_core::themes::package::art::TextRole::Body
+            };
             let piece = Piece::new(spans, row, number, Message::Link, Message::Select)
                 .unlined(yapfast_core::emoji::card::LINK)
                 .item(self.lanes.row_look(row).map(|look| look.item.clone()))
@@ -789,28 +1010,56 @@ impl<'c> crate::ctx::Ctx<'c> {
                 .moving(moving)
                 .size(size, (size * ratio).round())
                 .color(ink)
-                .fill()
+                .light(crate::theme_effects::text_light(self, light_role));
+            // A bubble's words hug them, and still wrap at the bubble's
+            // width when the window is narrower than they are long.
+            let piece = if hugs { piece.wraps() } else { piece.fill() };
+            let piece = piece
                 // Text in no timeline's row (a found card's) selects
                 // nothing: a press on it is the card's.
                 .starts(row != usize::MAX)
                 .selection(
                     self.lanes.selected(row, number),
                     self.lanes.timeline.selecting,
-                    theme.selection,
+                    theme.token_colour("selection", theme.selection),
                 )
                 .spot(self.link_spot)
                 .link_menu(|link| Message::Timeline(crate::timeline::Event::RowLink(link)));
             let shown: Element<'c, Message> = if part.shape == Shape::Code {
-                let (ground, line) = (theme.panel, theme.line);
-                container(piece)
+                let surface = yapfast_core::themes::package::art::ArtSurface::Code;
+                let decorated = self.themes.decorates(&theme.id, surface)
+                    || theme.package_paint("code").is_some();
+                let ground = if decorated {
+                    Color::TRANSPARENT
+                } else {
+                    theme.panel
+                };
+                let line = theme.line;
+                let mut border = theme.surface_border("code", 4.0, 1.0, line);
+                let outline_fallback = border;
+                if theme.outline("code").is_some() {
+                    border.width = 0.0;
+                }
+                let shadow = theme.surface_shadow("code", iced::Shadow::default());
+                let code = container(piece)
                     .padding(size / 2.0)
                     .width(Length::Fill)
                     .style(move |_| container::Style {
                         background: Some(ground.into()),
-                        border: crate::style::edge(line, 4.0),
+                        border,
+                        shadow,
                         ..container::Style::default()
-                    })
-                    .into()
+                    });
+                let code = crate::theme_art::surface(code, self, surface);
+                crate::theme_art::outlined(
+                    code,
+                    self,
+                    yapfast_core::themes::layout::BorderPlace::Code,
+                    "code",
+                    4.0,
+                    outline_fallback.width,
+                    outline_fallback.color,
+                )
             } else {
                 piece.into()
             };
@@ -841,6 +1090,62 @@ impl<'c> crate::ctx::Ctx<'c> {
             }));
         }
         parts.into()
+    }
+
+    /// Single-line plain text with inline custom emoji pictures (animating
+    /// when `plays` is true), falling back cleanly to `:name:` until each
+    /// emoji's picture arrives; prefixed by `prefix` spans if any.
+    pub fn inline_emoji_line(
+        self,
+        prefix: &[&'c str],
+        text: &'c str,
+        emoji: &'c [yapfast_core::chat::CustomEmoji],
+        look: Look,
+        emoji_side: u32,
+        plays: bool,
+    ) -> Element<'c, Message> {
+        let mut spans: Vec<Span<'c, &'c str, Font>> = Vec::new();
+        let mut pictures = Vec::new();
+        let mut moving: Vec<(usize, Box<dyn crate::piece::Moving + 'c>)> = Vec::new();
+        for &part in prefix {
+            if !part.is_empty() {
+                spans.push(span(part).color(look.ink));
+            }
+        }
+        for part in split_emoji(text, emoji) {
+            match part {
+                InlinePart::Text(text) => spans.push(span(text).color(look.ink)),
+                InlinePart::Emoji(custom) => {
+                    let index = spans.len();
+                    let playing = plays
+                        .then(|| {
+                            self.playing_emoji(&custom.picture, emoji_side, &self.pictures.players)
+                        })
+                        .flatten();
+                    if let Some(playing) = playing {
+                        moving.push((index, Box::new(playing)));
+                        spans.push(span(EMOJI_MARK_STR).size(emoji_side as f32).color(look.ink));
+                    } else if let Some(picture) =
+                        self.picture(&custom.picture, emoji_side, emoji_side, false)
+                    {
+                        pictures.push((index, picture));
+                        spans.push(span(EMOJI_MARK_STR).size(emoji_side as f32).color(look.ink));
+                    } else {
+                        spans.push(span(custom.text.as_str()).color(look.ink));
+                    }
+                }
+            }
+        }
+        if spans.is_empty() {
+            spans.push(span("").color(look.ink));
+        }
+        Piece::new(spans, usize::MAX, 0, Message::Link, Message::Select)
+            .pictures(pictures)
+            .moving(moving)
+            .size(look.size, look.line_height)
+            .color(look.ink)
+            .starts(false)
+            .into()
     }
 }
 
@@ -911,7 +1216,28 @@ mod tests {
         assert!(find("it").italic);
         assert!(find("gone").strike);
         assert!(find("code").code);
-        assert!(find("under").bold);
+        assert!(find("under").underline && !find("under").bold);
+    }
+
+    #[test]
+    fn double_underscores_underline_as_discord_draws_them() {
+        let runs = runs("__**both**__ ___it___ `__code__`");
+        let find = |text: &str| runs.iter().find(|run| run.text == text).unwrap().clone();
+        assert!(find("both").underline && find("both").bold);
+        assert!(find("it").underline && find("it").italic);
+        assert!(!find("__code__").underline);
+    }
+
+    #[test]
+    fn the_shrug_keeps_its_backslash() {
+        let body = parse(
+            "¯\\_(ツ)_/¯ and `¯\\_(ツ)_/¯` and \\_x",
+            &[],
+            0,
+            "m",
+            |_| false,
+        );
+        assert_eq!(body.plain(), "¯\\_(ツ)_/¯ and ¯\\_(ツ)_/¯ and _x");
     }
 
     #[test]
@@ -930,6 +1256,28 @@ mod tests {
     fn syntax_discord_lacks_shows_as_typed() {
         let body = parse("a\n---\n#### four", &[], 0, "m", |_| false);
         assert_eq!(body.plain(), "a\n---\n#### four");
+    }
+
+    #[test]
+    fn dashed_separators_keep_links_and_inline_code_formatted() {
+        let url = "https://github.com/yapfast/yapfast/pull/3";
+        let body = parse(
+            &format!("builds:\n<{url}>\n`npm install`\n--------\nnext"),
+            &[],
+            0,
+            "m",
+            |_| false,
+        );
+        assert_eq!(
+            body.plain(),
+            format!("builds:\n{url}\nnpm install\n--------\nnext")
+        );
+        let runs = body.parts.iter().flat_map(|part| &part.runs);
+        assert!(runs.clone().any(|run| run.link.as_deref() == Some(url)));
+        assert!(
+            runs.clone()
+                .any(|run| run.code && run.text == "npm install")
+        );
     }
 
     #[test]
@@ -1011,8 +1359,80 @@ mod tests {
     }
 
     #[test]
+    fn group_dm_notices_link_targets_and_edit_group() {
+        use yapfast_core::chat::{ChatMessage, Notice, NoticeKind};
+        let message = ChatMessage {
+            author: "Ann".into(),
+            sender: "discord:5".into(),
+            time: "21:57".into(),
+            ..Default::default()
+        };
+        let renamed = Notice {
+            kind: NoticeKind::ChannelNameChange {
+                name: "coup d'état".into(),
+                group: true,
+                post: false,
+            },
+            text: String::new(),
+        };
+        let body = notice(&message, &renamed, 0xffffff, 0x808080);
+        let runs = &body.parts[0].runs;
+        assert!(runs.iter().any(|run| run.text == "coup d'état" && run.bold));
+        assert!(runs.iter().any(|run| {
+            run.text == "Edit Group"
+                && run.link.as_deref() == Some(crate::links::EDIT_GROUP_LINK)
+                && run.color.is_none()
+        }));
+
+        let added = Notice {
+            kind: NoticeKind::RecipientAdd {
+                target: Some(("9".into(), "Bob".into())),
+                group: true,
+            },
+            text: String::new(),
+        };
+        let body = notice(&message, &added, 0xffffff, 0x808080);
+        assert!(
+            body.parts[0].runs.iter().any(|run| {
+                run.text == "Bob" && run.link.as_deref() == Some("yapfast:author/9")
+            })
+        );
+    }
+
+    #[test]
     fn emoji_alone_show_large() {
         assert!(only_emoji("🎉 👍🏽"));
         assert!(!only_emoji("🎉 yes"));
+    }
+
+    #[test]
+    fn split_emoji_separates_text_and_custom_emoji_in_order() {
+        let emoji = vec![
+            yapfast_core::chat::CustomEmoji {
+                text: ":AMkiss:".into(),
+                id: "1".into(),
+                animated: false,
+                usable: true,
+                picture: "https://cdn/emojis/1.png".into(),
+            },
+            yapfast_core::chat::CustomEmoji {
+                text: ":party:".into(),
+                id: "2".into(),
+                animated: true,
+                usable: true,
+                picture: "https://cdn/emojis/2.gif".into(),
+            },
+        ];
+        assert_eq!(
+            split_emoji("hi :AMkiss::party: and :nope:", &emoji),
+            vec![
+                InlinePart::Text("hi "),
+                InlinePart::Emoji(&emoji[0]),
+                InlinePart::Emoji(&emoji[1]),
+                InlinePart::Text(" and :nope:"),
+            ]
+        );
+        assert!(split_emoji("", &emoji).is_empty());
+        assert_eq!(split_emoji("plain", &[]), vec![InlinePart::Text("plain")]);
     }
 }

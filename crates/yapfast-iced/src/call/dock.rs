@@ -1,7 +1,9 @@
 //! The call's dock above the account's card: what the connection is doing
 //! and for how long, its channel's line (which opens the call), noise
-//! suppression and leaving; while sharing, that it's live; the soundboard,
-//! camera and share buttons; and what went wrong, with a way to dismiss it.
+//! suppression and leaving; who's in the call, with their marks, when
+//! Settings turn the list on; while
+//! sharing, that it's live; the soundboard, camera and share buttons; and
+//! what went wrong, with a way to dismiss it.
 
 use std::time::{Duration, Instant};
 
@@ -15,10 +17,11 @@ use super::{Event, Popup, voice_ready};
 use crate::{
     app::{App, Message},
     controls::{self, Kind, lights},
-    fonts::BOLD,
+    elide::elide,
+    fonts::{BOLD, MEDIUM},
     pictures::Icon,
     style::{faded, fill},
-    widgets::Pic,
+    widgets::{Pic, RightPress},
 };
 
 /// The dock's left column, where its icons sit on the rail's axis.
@@ -111,7 +114,7 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
             .on_press(Message::Call(Event::OpenCall))
             .into()
     } else {
-        head.into()
+        crate::call::details::link_touch(ctx, head)
     };
     let mut words = column![head];
     if active {
@@ -128,7 +131,6 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
                     ..Padding::ZERO
                 })
                 .align_y(Alignment::Center),
-            false
         ),
         container(words.width(Length::Fill))
             .width(Length::Fill)
@@ -158,7 +160,23 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
             Some(Message::Call(Event::Noise)),
         ));
     }
-    if active {
+    // A gel theme's leave is the danger gel (as asked).
+    let gel_leave = active
+        .then(|| {
+            crate::theme_art::gel_call_button(
+                ctx,
+                Icon::PhoneOff,
+                18,
+                "Leave voice",
+                crate::theme_art::GelTone::Danger,
+                (32.0, 32.0),
+                (voice.phase != Phase::Leaving).then_some(Message::Call(Event::Leave)),
+            )
+        })
+        .flatten();
+    if let Some(leave) = gel_leave {
+        top = top.push(leave);
+    } else if active {
         top = top.push(dock_icon(
             ctx,
             Icon::PhoneOff,
@@ -174,6 +192,12 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
         right: 8.0,
         left: 0.0,
     });
+    if active
+        && ctx.layout.dock_people
+        && let Some(people) = people(ctx, voice)
+    {
+        dock = dock.push(people);
+    }
     if active && let Some(sharing) = &voice.sharing {
         dock = dock.push(sharing_line(ctx, voice, sharing));
     }
@@ -186,14 +210,38 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
         });
         let when = |message: Message| ready.then_some(message);
         let face = |icon| ctx.look.glyph(icon, 20, theme.secondary);
+        // A gel theme's are gel pills, lit while on.
+        let gel = |icon, label: &'static str, on: bool, message: Option<Message>| {
+            crate::theme_art::gel_call_button(
+                ctx,
+                icon,
+                20,
+                label,
+                if on {
+                    crate::theme_art::GelTone::Lit
+                } else {
+                    crate::theme_art::GelTone::Plain
+                },
+                (Length::Fill, 32.0),
+                message,
+            )
+        };
         if voice.soundboard.is_some() {
-            buttons = buttons.push(ctx.spot(controls::dock_button(
-                face(Icon::Soundboard),
-                "Open Soundboard",
-                false,
-                theme,
-                when(Message::Call(Event::Open(Popup::Soundboard))),
-            )));
+            let message = when(Message::Call(Event::Open(Popup::Soundboard)));
+            buttons = buttons.push(ctx.popup_on_right_click(
+                gel(Icon::Soundboard, "Open Soundboard", false, message.clone()).unwrap_or_else(
+                    || {
+                        controls::dock_button(
+                            face(Icon::Soundboard),
+                            "Open Soundboard",
+                            false,
+                            theme,
+                            message,
+                        )
+                    },
+                ),
+                Popup::SoundboardVolume,
+            ));
         }
         if voice.can_film {
             let on = voice.camera_phase != voice::CameraPhase::Off;
@@ -204,13 +252,12 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
             } else {
                 "Turn on camera"
             };
-            buttons = buttons.push(controls::dock_button(
-                face(if on { Icon::Video } else { Icon::VideoOff }),
-                label,
-                on,
-                theme,
-                when(Message::Call(Event::Camera)),
-            ));
+            let icon = if on { Icon::Video } else { Icon::VideoOff };
+            let message = when(Message::Call(Event::Camera));
+            buttons =
+                buttons.push(gel(icon, label, on, message.clone()).unwrap_or_else(|| {
+                    controls::dock_button(face(icon), label, on, theme, message)
+                }));
         }
         // Stopping is beside "Your screen"; while the system's dialog
         // first picks what to share, there's nothing to switch yet.
@@ -219,17 +266,17 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
                 .sharing
                 .as_ref()
                 .is_none_or(|sharing| sharing.phase == voice::SharePhase::Live);
-            buttons = buttons.push(ctx.spot(controls::dock_button(
-                face(Icon::ScreenShare),
-                if sharing {
-                    "Switch screen or window"
-                } else {
-                    "Share your screen"
-                },
-                sharing,
-                theme,
-                (ready && live).then_some(Message::Call(Event::Open(Popup::Share))),
-            )));
+            let label = if sharing {
+                "Switch screen or window"
+            } else {
+                "Share your screen"
+            };
+            let message = (ready && live).then_some(Message::Call(Event::Open(Popup::Share)));
+            buttons = buttons.push(ctx.spot(
+                gel(Icon::ScreenShare, label, sharing, message.clone()).unwrap_or_else(|| {
+                    controls::dock_button(face(Icon::ScreenShare), label, sharing, theme, message)
+                }),
+            ));
         }
         dock = dock.push(buttons);
     }
@@ -247,6 +294,19 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Message>> {
     } else if let Some(warning) = &voice.warning {
         dock = dock.push(indent(
             text(warning.clone()).size(13).color(theme.accent).into(),
+            LEAD,
+        ));
+    }
+    if voice
+        .sharing
+        .as_ref()
+        .is_some_and(|sharing| sharing.gpu_encoding_fallback)
+    {
+        dock = dock.push(indent(
+            text("GPU encoding is unavailable for this stream. Using H.264 on the CPU.")
+                .size(13)
+                .color(theme.accent)
+                .into(),
             LEAD,
         ));
     }
@@ -291,6 +351,8 @@ fn detail_line<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     let line = button(
         text(detail)
             .size(13)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
             .wrapping(text::Wrapping::None)
             .shaping(text::Shaping::Advanced),
     )
@@ -325,7 +387,11 @@ fn sharing_line<'a>(
     let theme = ctx.look.theme;
     let live = sharing.phase == voice::SharePhase::Live;
     let lead: Element<'a, Message> = if live {
-        container(controls::live_pill(theme, None))
+        let activity_themed = ctx
+            .themes
+            .content(&theme.id, ctx.layout.theme_content.contains(&theme.id))
+            .is_some_and(|c| c.activity == yapfast_core::themes::content::Follow::Theme);
+        container(controls::live_pill_in(theme, activity_themed, None))
             .padding(Padding {
                 left: 20.0,
                 ..Padding::ZERO
@@ -371,6 +437,122 @@ fn sharing_line<'a>(
         ),
     ]
     .align_y(Alignment::Center)
+    .into()
+}
+
+/// How many people the dock lists before "and N more".
+const LISTED: usize = 8;
+
+/// Who else is in the call, under the dock's status: the first eight and
+/// how many more. The named list is Yapfast's own (Discord's panel has only
+/// an opt-in row of faces); like that row it leaves this account out, and
+/// alone in the call there's no list.
+fn people<'a>(ctx: crate::ctx::Ctx<'a>, voice: &'a voice::State) -> Option<Element<'a, Message>> {
+    let room = voice.room.as_deref()?;
+    let others = || voice.participants.iter().filter(|person| !person.local);
+    let count = others().count();
+    if count == 0 {
+        return None;
+    }
+    let mut list = column![].spacing(2);
+    for person in others().take(LISTED) {
+        list = list.push(person_row(ctx, room, person));
+    }
+    let more = count.saturating_sub(LISTED);
+    if more > 0 {
+        list = list.push(
+            container(
+                text(format!("and {more} more"))
+                    .size(12)
+                    .color(ctx.look.theme.muted),
+            )
+            .padding(Padding {
+                left: 30.0,
+                ..Padding::ZERO
+            }),
+        );
+    }
+    Some(
+        container(list)
+            .padding(Padding {
+                left: 22.0,
+                ..Padding::ZERO
+            })
+            .width(Length::Fill)
+            .into(),
+    )
+}
+
+/// Someone in the call: their picture, ringed while they speak, their
+/// name, bold while they speak, and their mic and headphone marks, red
+/// when a server set them; faint while their connection is gone. A click
+/// opens their card, a right click their voice menu.
+fn person_row<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    room: &str,
+    person: &'a voice::Participant,
+) -> Element<'a, Message> {
+    let theme = ctx.look.theme;
+    let speaking = super::speaking(person);
+    let opacity = if person.connected { 1.0 } else { 0.5 };
+    let ink = if speaking {
+        theme.text
+    } else {
+        theme.secondary
+    };
+    let ring = if speaking {
+        theme.live
+    } else {
+        Color::TRANSPARENT
+    };
+    let avatar = container(ctx.avatar(person.avatar.as_deref(), &person.user, 20.0, 10.0, opacity))
+        .padding(2)
+        .style(move |_| iced::widget::container::Style {
+            border: iced::Border {
+                color: ring,
+                width: 2.0,
+                radius: 12.0.into(),
+            },
+            ..Default::default()
+        });
+    let name = elide(person.user.as_str())
+        .size(14)
+        .font(if speaking { BOLD } else { MEDIUM })
+        .color(faded(ink, opacity));
+    let mut line = row![avatar, container(name).width(Length::Fill)]
+        .spacing(6)
+        .height(28)
+        .align_y(Alignment::Center);
+    let mark = |icon, server: bool| {
+        ctx.look
+            .glyph(icon, 16, if server { theme.danger } else { theme.muted })
+    };
+    if person.speaking_blocked {
+        line = line.push(mark(Icon::MicOff, true));
+    } else if person.muted || person.deafened {
+        line = line.push(mark(Icon::MicOff, person.server_muted));
+    }
+    if person.deafened {
+        line = line.push(mark(Icon::HeadphoneOff, person.server_deafened));
+    }
+    let hover = theme.hover;
+    let face = button(line)
+        .padding(Padding {
+            left: 2.0,
+            right: 6.0,
+            ..Padding::ZERO
+        })
+        .width(Length::Fill)
+        .on_press(Message::Call(Event::Profile(person.person.clone())))
+        .style(move |_, status| iced::widget::button::Style {
+            background: lights(status).then(|| hover.into()),
+            border: crate::style::round(4),
+            ..Default::default()
+        });
+    let (room, user, spot) = (room.to_owned(), person.id.clone(), ctx.pressed);
+    RightPress::new(face, move |_| {
+        Message::Call(Event::Person(room.clone(), user.clone(), spot.get()))
+    })
     .into()
 }
 

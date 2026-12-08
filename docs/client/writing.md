@@ -6,10 +6,11 @@ The composer (`composer.rs`) shows, in a message
 request's place, its Accept and Ignore; over the field, the reply's bar
 with "@ On" or "@ Off" (whether the reply mentions its author) and its
 cancel; in a channel this account may not write in, Discord's one bar
-saying so; under it, why it can't send (timed out until a time in the
-clock Settings chose, Discord disconnected) when it can't, and in a build
-with Matrix whether the room is end-to-end encrypted (with a lock if it
-is; an unencrypted Matrix room is read only). The field writes the core's
+saying so; on the strip over it, why it can't send (timed out until a
+time in the clock Settings chose, Discord disconnected) when it can't,
+and in a build with Matrix why a Matrix room can't be written in (this
+device not verified, or the room unencrypted and so read only). The
+field writes the core's
 draft for the open room, which
 also tells the room this account is typing; its outline lightens while
 it has the keys. Enter sends, Shift+Enter breaks the line, Up in an
@@ -21,20 +22,31 @@ the desktop's primary selection, and a middle click pastes it at the
 pointer, taking no autoscroll; the field that took the keys last, by any
 button, holds them alone.
 
+The eye button (Preview formatting) by a composer shows its draft above
+it, laid out as the timeline will show the message, by Discord's rules
+(`composer::draft_preview`); it follows the typing and closes when the
+draft empties. Enter sends the text as typed.
+
+Typing with no field focused takes the text reported by the keyboard layout
+into the composer. A dead key waits for the next key to produce text.
+
 Files go with the next message (`uploads.rs`) from the system's file
 dialog (the + where nothing else can start, or the + menu's "Upload a
 File", whose Create Thread shows greyed until threads come; its Create
-Poll opens Create a Poll, see [dialogs](dialogs.md)), from Ctrl+V (files
+Poll opens Create a Poll, see [dialogs](dialogs.md)), from Ctrl+V in the
+channel's composer, the thread beside's, the New Thread form's or a new
+forum post's message (files
 copied in a file manager, or a picture, which
 the root crate's `paste.rs` reads and saves as `image.<extension>` in a
 folder removed as Yapfast closes; text otherwise; files are looked for
 even with ten waiting, so the core says why they can't go, and not where
 files never go, the preview or a channel not to write in, which take the
 text), or dropped on the
-window (winit's drops on X11 and Windows, the root crate's `drop.rs` on
-Wayland, whose data device winit doesn't take). Files over the thread
-beside below its head go to the thread instead (`uploads.rs`'s
-`over_aside`): on Wayland the desktop says where the drag is; on X11 and
+window (winit's drops on X11 and Windows, Iced's clipboard device on
+Wayland, where winit takes none). Files over the thread
+beside below its head go to the thread instead, and over the New Thread
+form to its first message (`uploads.rs`'s `over_aside` and
+`drop_place`): on Wayland the desktop says where the drag is; on X11 and
 Windows, where winit says nothing of where, the root crate's
 `drop::Pointer` asks the platform where the pointer is (`Desktop::pointer`,
 made once as files come over the window) every 40 ms while they hover
@@ -51,8 +63,13 @@ Discord's edit tint: the text becomes a field of its own there, with the
 emoji button beside it and "escape to cancel • enter to save" under it,
 both links. The room's draft and a reply being written stay as they
 were. Starting an edit gives the field the keys and scrolls the row into
-view; Enter saves (the core asks whether to delete a message emptied),
-Escape cancels.
+view. Message fields grow with their text up to half the available window
+height. When text overflows, a scrollbar inside the field shows its position,
+and the thumb, wheel or touchpad can scroll it. A wheel notch scrolls the
+field over several frames, and small touchpad movements accumulate. The
+field keeps vertical wheel input at its ends. Dragging a selection past the top or bottom edge
+scrolls faster the farther the pointer moves, while extending the selection.
+Enter saves (the core asks whether to delete a message emptied), and Escape cancels.
 
 Over the field typed in last (`suggest.rs`), an `@` or `#` word suggests
 the people, roles and channels the core finds, and a `:name` word of two
@@ -87,10 +104,15 @@ the emoji alone at the reaction popup's size (408 by 432). The emoji tab
 lists the Discord account's Favorites, its Frequently Used (for a
 reaction, the emoji it reacts with most), each server's custom emoji
 (those this account may not use here greyed with a lock), then Unicode's
-categories; the rail jumps between them, a search lists the matches, the
-foot names the emoji pointed at (or the rail's section, by its mark and
-name), and each emoji's star keeps it among the
-favourites as Discord's settings do. The GIFs tab is Discord's over Klipy:
+categories (Symbols ending as Discord's does with the 26 lone letters,
+`:regional_indicator_z:` to `:regional_indicator_a:`); the rail jumps
+between them, a search lists the matches, the foot names the emoji
+pointed at (or the rail's section, by its mark and name), and each
+emoji's star keeps it among the
+favourites as Discord's settings do. A click puts the emoji in and closes
+the picker; Shift and a click puts it in and keeps the picker open, as in
+Discord's client, for the composer, the edit and a reaction (a status or a
+poll answer takes one, so it closes). The GIFs tab is Discord's over Klipy:
 a home of Favorites, Trending GIFs and the trending terms, a search a
 quarter second after typing pauses, suggested terms under a search that
 found few, the GIFs in a masonry of columns about 200 px wide; a click
@@ -125,15 +147,44 @@ the tab lets go of them all the same way (the window going, with
 `Action::UnloadEmojiPictures`, as no settle follows), and opening it starts
 `Action::CacheEmojiPictures`.
 
-Who else is typing shows just above the composer (`typing.rs`): three
-dots under the avatars that rise in turn, drawn in their own widget at
-twenty frames a second while they show, and "Sam is typing..." where the
-messages' text starts, breathing between half and full
-brightness under a veil of the chat's ground, drawn the same way. While
-moving pictures don't play (`pictures::plays`) the dots stand level, the
-words hold still, and neither asks for frames. Under a message of one's own that didn't go:
-"Sending..." with Cancel while its files upload, "Not sent yet" while
-the connection is down, "Not sent" with Retry; under an answer only this
+Over the composer is a 16 px strip of the chat's own ground (`typing.rs`),
+laid out as Discord's in a text channel, whose 24 px strip fills the 24 px
+between the last message and the box; here the list's 8 px tail is part
+of those 24 px. The list ends above the strip, so
+nothing in it ever lies over a message, and it is there whether anyone
+types or not, so nothing moves as its line comes and goes. On its left is
+who else is typing, or why this account can't send when it can't. The
+typing line has three dots under the avatars, 24 px from the chat's edge,
+that pulse in turn as Discord's do (each from 80% and a third of the text
+colour to full and back in the first half of its 1.2 s), drawn in their
+own widget at twenty frames a second while they show; then, where the
+messages' text starts, the core's `typing_line` in 12 px, the names
+semibold in the text colour and the rest medium in the secondary one:
+"**Sam** is typing...", "**Sam** and **Riley** are typing...", "**A**,
+**B** and **C** are typing...", then "**Several people** are typing...".
+One to three names too long for the strip give "**Multiple people** are
+typing..." (`typing_line_short`). While nobody types there are no dots
+and no frames are asked for; while moving pictures don't play
+(`pictures::plays`) the dots stand full and still. The same dots, smaller
+and white, stand in a DM row's status dot while someone else types there
+(`typing::badge`; see [navigation](navigation.md)).
+
+On the strip's right, wherever the channel has a slowmode
+(`ChatRoom::slowmode`), Discord's note by a stopwatch: "Slowmode Immune"
+for an account that may bypass it (`ChatRoom::slowed` is false), the wait
+left as "0:42" after a message of its own, else "Slowmode is enabled.",
+with "Slowmode is enabled. Members can send one message every 30
+seconds." in its tooltip. The wait is the client's guess, as Discord's:
+the slowmode plus 100 ms from when a message or sticker of its own went
+(`AppState::slowmode_until`). A message or sticker sent during it isn't
+sent: the draft stays, and the note turns red for a second
+(`AppState::slowmode_held`). While the wait counts down the window ticks
+each second.
+
+Under a message of one's own that didn't go: "Uploading... N%" with a
+bar while its files upload to Discord and "Processing..." once they are
+up ("Sending..." with Cancel on Matrix), "Not sent yet" while the
+connection is down, "Not sent" with Retry; under an answer only this
 account sees, "Only you can see this · Dismiss message".
 
 Rows are built only near the view at heights worked out ahead; once built,

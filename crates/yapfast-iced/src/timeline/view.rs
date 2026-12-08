@@ -14,16 +14,16 @@ use yapfast_core::chat::ChatMessage;
 use crate::{
     app::{Message, key},
     controls::bar,
-    fonts::{BOLD, MEDIUM, SEMIBOLD},
-    pictures::{Face, Icon},
+    fonts::{BOLD, MEDIUM, REGULAR, SEMIBOLD},
+    pictures::{Face, GroupIcon, Icon},
     style::{corners, rounded, scrollbar},
     widgets::{Corner, RightPress, Rows, Settle, Watch},
 };
 
 use super::{
-    ASIDE, DIVIDER, EDGE, Edge, Event, GROUP_GAP, Intro, KEYED_EDGE, MENTION_EDGE, MENTION_GOLD,
-    MENTIONED, MENTIONED_HOVER, PRESENT_BAR, REPLY_EDGE, REPLY_TARGET, REPLY_TARGET_HOVER, ROW_GAP,
-    RowLook, TAIL, TIMELINE, UNREAD_BAR, top_space,
+    ASIDE, DIVIDER, EDGE, Edge, Event, Intro, KEYED_EDGE, MENTION_EDGE, MENTION_GOLD, MENTIONED,
+    MENTIONED_HOVER, PRESENT_BAR, REPLY_EDGE, REPLY_TARGET, REPLY_TARGET_HOVER, RowLook, TAIL,
+    TIMELINE, UNREAD_BAR, top_space,
 };
 
 /// What the unread bar says: how many new messages (more when the window
@@ -52,6 +52,35 @@ pub fn unread_label(unread: &[Arc<ChatMessage>], more: bool) -> String {
 }
 
 pub(crate) fn timeline<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
+    let ready = !ctx.lanes.timeline.messages.is_empty() || ctx.lanes.timeline.edge.ready;
+    let list = timeline_content(ctx);
+    // A theme's art or glass under the chat shows through the list; the
+    // fade's solid cover would hide it, so the messages come in at once.
+    let bare = ctx.themes.decorates(
+        &ctx.look.theme.id,
+        yapfast_core::themes::package::art::ArtSurface::Chat,
+    );
+    reveal_messages(ctx, list, ready, !bare)
+}
+
+/// Messages fading in over their skeleton once `ready`, on the chat's
+/// solid ground; `fades` false (or Reduce Motion) shows them at once.
+pub(crate) fn reveal_messages<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    list: Element<'a, Message>,
+    ready: bool,
+    fades: bool,
+) -> Element<'a, Message> {
+    crate::widgets::motion::loaded(
+        list,
+        ready,
+        ctx.look.theme.chat,
+        fades && !ctx.layout.reduced_motion(),
+        message_placeholder(ctx.look.theme.raised),
+    )
+}
+
+fn timeline_content<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     if ctx.lanes.timeline.messages.is_empty() {
         return conversation_start(ctx);
     }
@@ -68,9 +97,8 @@ pub(crate) fn timeline<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         |heights| Message::Timeline(Event::Measured(heights)),
         ctx.lanes.timeline.found.clone(),
         pivot,
+        ctx.lanes.timeline.height,
     );
-    // A short history is held down, its newest message over the composer.
-    let lead = (ctx.lanes.timeline.height - ctx.lanes.timeline.total_height()).max(0.0);
     for index in first..last {
         rows.push(
             key(&ctx.lanes.timeline.messages[index].item),
@@ -79,13 +107,19 @@ pub(crate) fn timeline<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
             timeline_row(ctx, index),
         );
     }
-    let list = scroll_view(column![Space::new().height(lead), rows])
+    let list = scroll_view(rows)
         .id(TIMELINE)
         .anchor_bottom()
         .on_scroll(|viewport| Message::Timeline(Event::Scrolled(viewport)))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(scrollbar(ctx.look.theme));
+    // The scrollable reports its viewport as it scrolls, not as the window
+    // grows round a list too short to scroll: the room that holds a short
+    // history down is worked out from the height the list really has.
+    let list = iced::widget::sensor(list)
+        .on_show(|size| Message::Timeline(Event::Viewport(size)))
+        .on_resize(|size| Message::Timeline(Event::Viewport(size)));
     // Its scroll reports build the view again only when they matter.
     let list = Settle::new(list, |message| match message {
         Message::Timeline(Event::Scrolled(viewport)) => Some(viewport),
@@ -102,9 +136,6 @@ pub(crate) fn timeline<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         ctx.lanes.timeline.selecting.then_some(Message::SelectEnd),
     );
     let mut layers = stack![list].width(Length::Fill).height(Length::Fill);
-    if let Some(typing) = crate::typing::view(ctx) {
-        layers = layers.push(typing);
-    }
     // Discord's banner runs across the top, 7 px in from the left and 17
     // from the scrollbar's side.
     if let Some(bar) = unread_bar(ctx) {
@@ -157,6 +188,63 @@ pub(crate) fn timeline<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     crate::widgets::Spot::new(layers, &ctx.lanes.timeline.place).into()
 }
 
+/// A row's tint: the edit's, the jump's light, a mention's, the pointer's,
+/// or a theme's stripe.
+pub(crate) fn row_ground(ctx: crate::ctx::Ctx<'_>, index: usize, look: &RowLook) -> Option<Color> {
+    let theme = ctx.look.theme;
+    let message = ctx.row_message(index)?;
+    let pointed = crate::message::hover_bar::lit(ctx, &message.item);
+    let jumped = ctx.lanes.timeline.jump_lit.as_deref() == Some(message.item.as_str());
+    let edited = ctx.composer.editing.as_deref() == Some(message.item.as_str());
+    // As Slint's: in bubbles the jump's light and a mention's tint lie on
+    // the bubble (see `message::message_content`), not across the row.
+    let bubble = bubbled(ctx, message);
+    if edited {
+        // Discord's edit tint (#29292d on its dark theme).
+        Some(crate::theme::mix(theme.active, theme.chat, 0.84))
+    } else if bubble {
+        None
+    } else if jumped {
+        Some(Color {
+            a: 0.14,
+            ..theme.accent
+        })
+    } else if index < ASIDE && reply_target(ctx, message) {
+        Some(if pointed {
+            REPLY_TARGET_HOVER
+        } else {
+            REPLY_TARGET
+        })
+    } else if look.highlighted {
+        Some(if pointed {
+            theme.token_colour("mentioned-hover", MENTIONED_HOVER)
+        } else {
+            theme.token_colour("mentioned", MENTIONED)
+        })
+    } else if pointed && !crate::theme_effects::message_row_active(ctx) && !bubbled(ctx, message) {
+        // Slint lays no band under a bubble's row; the bubble is the
+        // message.
+        Some(theme.row_hover)
+    } else {
+        None
+    }
+    .or_else(|| {
+        theme
+            .surface_stripe("row")
+            .filter(|stripe| stripe.messages && index % 2 == 1)
+            .map(|stripe| stripe.colour)
+    })
+}
+
+/// Whether a reply being written answers this message.
+fn reply_target(ctx: crate::ctx::Ctx<'_>, message: &yapfast_core::chat::ChatMessage) -> bool {
+    matches!(
+        ctx.state.compose(),
+        Some(yapfast_core::application::Compose::Reply { item, .. })
+            if item.as_str() == message.item.as_str()
+    )
+}
+
 /// One row: the history's edge above the first, a divider above a new
 /// day or the first unread message, then the message on its tint.
 pub fn timeline_row<'a>(ctx: crate::ctx::Ctx<'a>, index: usize) -> Element<'a, Message> {
@@ -164,6 +252,8 @@ pub fn timeline_row<'a>(ctx: crate::ctx::Ctx<'a>, index: usize) -> Element<'a, M
         return Space::new().into();
     };
     let theme = ctx.look.theme;
+    let spacing = theme.spacing();
+    let message_gap = super::rows::row_gap(spacing);
     let aside = index >= ASIDE;
     let edge = if aside {
         index == ASIDE && ctx.lanes.aside.is_some_and(|aside| aside.ready)
@@ -182,84 +272,138 @@ pub fn timeline_row<'a>(ctx: crate::ctx::Ctx<'a>, index: usize) -> Element<'a, M
         if look.divided() {
             above = above.push(divider(ctx, look));
         }
-        whole = whole.push(container(above).padding(
-            Padding::ZERO.top(top_space(look) - if look.divided() { DIVIDER } else { 0.0 }),
-        ));
-    }
-    let pointed = ctx.pointed.message.as_deref() == Some(message.item.as_str());
-    let jumped = ctx.lanes.timeline.jump_lit.as_deref() == Some(message.item.as_str());
-    let edited = ctx.composer.editing.as_deref() == Some(message.item.as_str());
-    // The message a reply being written answers is blurple, not gold.
-    let target = !aside
-        && matches!(
-            ctx.state.compose(),
-            Some(yapfast_core::application::Compose::Reply { item, .. })
-                if item.as_str() == message.item.as_str()
+        whole = whole.push(
+            container(above).padding(
+                Padding::ZERO
+                    .top(top_space(look, spacing) - if look.divided() { DIVIDER } else { 0.0 }),
+            ),
         );
-    let ground = if edited {
-        // Discord's edit tint (#29292d on its dark theme).
-        Some(crate::theme::mix(theme.active, theme.chat, 0.84))
-    } else if jumped {
-        Some(Color {
-            a: 0.14,
-            ..theme.accent
-        })
-    } else if target {
-        Some(if pointed {
-            REPLY_TARGET_HOVER
-        } else {
-            REPLY_TARGET
-        })
-    } else if look.highlighted {
-        Some(if pointed { MENTIONED_HOVER } else { MENTIONED })
-    } else if pointed {
-        Some(theme.row_hover)
-    } else {
+    }
+    let pointed = crate::message::hover_bar::lit(ctx, &message.item);
+    // The message a reply being written answers is blurple, not gold.
+    let target = !aside && reply_target(ctx, message);
+    // A card carries its own tint, mark and edge, leaning with it, as
+    // Slint's; the row under it stays bare.
+    let carded = spacing.cards_gap.is_some() && message.notice.is_none();
+    let ground = if carded {
         None
+    } else {
+        row_ground(ctx, index, look)
     };
     // The tint starts under the gap that sets a group apart from the one
     // above it, as Discord's does.
-    let gap = if !head && look.first { GROUP_GAP } else { 0.0 };
-    let tinted = container(crate::message::message_content(ctx, index, look))
+    let gap = if !head && look.first {
+        top_space(look, spacing)
+    } else {
+        0.0
+    };
+    let mut message_content = container(crate::message::message_content(ctx, index, look))
         .width(Length::Fill)
         .padding(Padding {
             top: if head || look.first {
                 0.0
             } else {
-                top_space(look)
+                top_space(look, spacing)
             },
-            bottom: ROW_GAP,
+            bottom: message_gap,
             ..Padding::ZERO
-        })
-        .style(move |_| container::Style {
-            background: ground.map(Into::into),
-            ..container::Style::default()
         });
-    let content = container(tinted)
+    // A theme's row inset (Slint's `row-inset-x`/`-y`): the band and its
+    // edges sit that far in from the row, clear of a pane's rim
+    // (Bubblegum's), over the message rather than its gap above.
+    let inset = theme.surface_inset("row").map(|(across, down)| Padding {
+        top: if head { 0.0 } else { top_space(look, spacing) } + down,
+        bottom: message_gap + down,
+        left: across,
+        right: across,
+    });
+    let band = |child: Element<'a, Message>| -> Element<'a, Message> {
+        match inset {
+            Some(inset) => container(child)
+                .padding(inset)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            None => child,
+        }
+    };
+    let mut ground_layer = None;
+    if let Some(ground) = ground {
+        let mut border = theme.surface_border("row", 0.0, 0.0, Color::TRANSPARENT);
+        border.radius = theme.row_radius(0.0).into();
+        let shadow = theme.surface_shadow("row", iced::Shadow::default());
+        let style = move |_: &_| container::Style {
+            background: Some(ground.into()),
+            border,
+            shadow,
+            ..Default::default()
+        };
+        if inset.is_some() {
+            ground_layer = Some(band(
+                container(Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(style)
+                    .into(),
+            ));
+        } else {
+            message_content = message_content.style(style);
+        }
+    }
+    let message_content = container(message_content)
         .width(Length::Fill)
         .padding(Padding::ZERO.top(gap));
-    let mut content = stack![content];
-    // The edges run down the message, from under the gap.
-    let edged = |ink: Color, width: f32| {
-        container(bar(ink, width, Length::Fill))
-            .height(Length::Fill)
-            .padding(Padding::ZERO.top(gap))
-    };
-    if target {
-        content = content.push(edged(REPLY_EDGE, MENTION_EDGE));
-    } else if look.highlighted {
-        content = content.push(edged(MENTION_GOLD, MENTION_EDGE));
+    let mut content = stack![message_content];
+    if let Some(ground) = ground_layer {
+        content = content.push_under(ground);
     }
-    if ctx.lanes.keyed == Some(message.item.as_str()) {
+    // The edges run down the message, from under the gap.
+    let edged = |ink: Color, width: f32| -> Element<'a, Message> {
+        if inset.is_some() {
+            band(bar(ink, width, Length::Fill).into())
+        } else {
+            container(bar(ink, width, Length::Fill))
+                .height(Length::Fill)
+                .padding(Padding::ZERO.top(gap))
+                .into()
+        }
+    };
+    if !carded && !bubbled(ctx, message) {
+        if target {
+            content = content.push(edged(REPLY_EDGE, MENTION_EDGE));
+        } else if look.highlighted {
+            content = content.push(edged(MENTION_GOLD, MENTION_EDGE));
+        }
+    }
+    if ctx.lanes.keyed == Some(message.item.as_str()) && !carded {
         content = content.push(edged(theme.accent, KEYED_EDGE));
     }
     // The hover bar floats over the row's top edge, so it never moves
     // the timeline. It stays while what it opened is open.
-    if (pointed || crate::message::hover_bar::kept(ctx, &message.item))
+    // A bubble carries its own bar beside it (see `message::message_content`).
+    if pointed
+        && !bubbled(ctx, message)
+        && !crate::message::hover_bar::steps_aside(ctx, &message.item)
         && let Some(actions) = crate::message::hover_bar::hover_bar(ctx, index)
     {
-        let body = if head { 0.0 } else { top_space(look) };
-        content = content.push(Corner::new(actions, 16.0, body - 16.0));
+        let body = if head { 0.0 } else { top_space(look, spacing) };
+        // As Slint's: in a log at its text column's start, over the line
+        // above, clear of the hovered one; on a first row with nothing over
+        // it, inside the row.
+        let log = crate::message::irc_column_left(ctx, message);
+        let top = if index == 0 && !head {
+            body + 4.0
+        } else if log.is_some() {
+            body + 4.0 - crate::message::BAR_HEIGHT
+        } else {
+            body - 16.0
+        };
+        // Over a card's right edge, as Slint's, 8 px in from it.
+        let corner = Corner::new(actions, if carded { 8.0 } else { 16.0 }, top);
+        content = content.push(match log {
+            Some(left) => corner.at_most(left),
+            None => corner,
+        });
     }
     // A right click opens the message's menu where the pointer is: the
     // press is in the list's space, which the lane's corner, as the press
@@ -269,14 +413,32 @@ pub fn timeline_row<'a>(ctx: crate::ctx::Ctx<'a>, index: usize) -> Element<'a, M
         let (lane, _) = ctx.lane_place(index);
         let origin = iced::Vector::new(lane.left, lane.top);
         Message::Timeline(Event::RowMenu(item.clone(), at + origin))
-    });
+    })
+    .intercept_left(
+        (ctx.delete_held && message.can_delete && !message.deleted)
+            .then(|| Message::QuickDelete(look.item.clone())),
+    );
+    let content = if carded {
+        content.into()
+    } else {
+        // As Slint's: a theme's row highlighter marks a plain row, not a
+        // bubble's (Bubblegum's band ran the row's width under its pill),
+        // and lies on the row's tint, clear of the gap above a group.
+        let mark_inset = inset.unwrap_or(Padding::ZERO.top(gap));
+        crate::theme_effects::message_row(
+            content,
+            ctx,
+            pointed && !bubbled(ctx, message),
+            mark_inset,
+        )
+    };
     whole = whole.push(
         mouse_area(content)
             .on_enter(Message::Timeline(Event::PointRow(look.item.clone(), true)))
             .on_exit(Message::Timeline(Event::PointRow(look.item.clone(), false))),
     );
     if look.last {
-        whole = whole.push(Space::new().height(TAIL - ROW_GAP));
+        whole = whole.push(Space::new().height((TAIL - message_gap).max(0.0)));
     }
     // A window of older messages ends with what's after it: newer
     // messages loading, or a way to load them.
@@ -317,15 +479,26 @@ pub(super) fn divider<'a>(ctx: crate::ctx::Ctx<'a>, look: &'a RowLook) -> Elemen
     let new = look.unread_start;
     let ink = if new { theme.danger } else { theme.line };
     let line = || {
-        container(bar(ink, Length::Fill, 1))
-            .width(Length::Fill)
-            .center_y(Length::Fill)
+        container(crate::theme_art::rule(
+            ctx,
+            yapfast_core::themes::layout::BorderPlace::Divider,
+            ink,
+            1.0,
+        ))
+        .width(Length::Fill)
+        .center_y(Length::Fill)
     };
     let mut middle = row![line()].align_y(Alignment::Center);
     if let Some(day) = &look.day {
+        let day = ctx.themes.label(
+            &theme.id,
+            yapfast_core::themes::chrome::Label::Day,
+            day.as_str(),
+            &[("date", day.as_str())],
+        );
         middle = middle
             .push(
-                container(text(day.as_str()).size(12).font(SEMIBOLD).color(if new {
+                container(text(day).size(12).font(SEMIBOLD).color(if new {
                     theme.danger
                 } else {
                     theme.muted
@@ -351,8 +524,15 @@ pub(super) fn divider<'a>(ctx: crate::ctx::Ctx<'a>, look: &'a RowLook) -> Elemen
 /// The "NEW" tag at the marker's right end: a red pill with a point at its
 /// left end that narrows to the line's height.
 fn new_tag<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
-    let (red, ink) = (ctx.look.theme.danger, ctx.look.theme.on_danger);
-    let pill = container(text("NEW").size(10).font(BOLD).color(ink))
+    let theme = ctx.look.theme;
+    let (red, ink) = (theme.danger, theme.on_danger);
+    let label = ctx.themes.label(
+        &theme.id,
+        yapfast_core::themes::chrome::Label::New,
+        "NEW",
+        &[],
+    );
+    let pill = container(text(label).size(10).font(BOLD).color(ink))
         .padding([0, 4])
         .height(13)
         .align_y(Alignment::Center)
@@ -391,9 +571,19 @@ pub fn edge_line<'a>(
         } else if edge.thread {
             format!("This is the start of the {} thread.", edge.name)
         } else {
-            format!("This is the start of #{}.", edge.name)
+            // A theme's own words for a channel's start, as Slint's.
+            ctx.themes.label(
+                &theme.id,
+                yapfast_core::themes::chrome::Label::Start,
+                format!("This is the start of #{}.", edge.name),
+                &[("channel", edge.name.as_str())],
+            )
         };
-        text(words).size(14).color(theme.muted).into()
+        text(words)
+            .size(theme.type_size("body", 14.0))
+            .font(theme.font("body", REGULAR))
+            .color(theme.muted)
+            .into()
     } else {
         edge_button(ctx, edge.loading, edge.failed, false, earlier)
     };
@@ -444,7 +634,10 @@ pub(super) fn edge_button<'a>(
     };
     let face = row![
         ctx.look.glyph(icon, 16, ink),
-        text(words).size(14).font(MEDIUM).color(theme.secondary)
+        text(words)
+            .size(theme.type_size("body", 14.0))
+            .font(theme.font("body", MEDIUM))
+            .color(theme.secondary)
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -475,9 +668,9 @@ pub(super) fn welcome<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     }
     let theme = ctx.look.theme;
     let title = |words: String, weight| {
-        text(words)
-            .size(32)
-            .font(weight)
+        text(theme.heading(&words).into_owned())
+            .size(theme.title_size(32.0))
+            .font(theme.font("headings", weight))
             .color(theme.text)
             .height(40)
             .wrapping(text::Wrapping::None)
@@ -495,7 +688,9 @@ pub(super) fn welcome<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
             block = block
                 .push(title("Welcome to".to_owned(), SEMIBOLD))
                 .push(title(name.clone(), SEMIBOLD));
-            text("This is the beginning of this server.").size(14)
+            text("This is the beginning of this server.")
+                .size(theme.type_size("body", 14.0))
+                .font(theme.font("body", crate::fonts::REGULAR))
         }
         _ => {
             let field = theme.field;
@@ -506,8 +701,23 @@ pub(super) fn welcome<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
                         .style(move |_| rounded(field, 34)),
                 )
                 .push(Space::new().height(8))
-                .push(title(format!("Welcome to #{}!", edge.name), BOLD));
-            text(format!("This is the start of the #{} channel.", edge.name)).size(16)
+                .push(title(
+                    ctx.themes.label(
+                        &theme.id,
+                        yapfast_core::themes::chrome::Label::Welcome,
+                        format!("Welcome to #{}!", edge.name),
+                        &[("channel", edge.name.as_str())],
+                    ),
+                    BOLD,
+                ));
+            text(ctx.themes.label(
+                &theme.id,
+                yapfast_core::themes::chrome::Label::Start,
+                format!("This is the start of the #{} channel.", edge.name),
+                &[("channel", edge.name.as_str())],
+            ))
+            .size(theme.type_size("body", 16.0))
+            .font(theme.font("body", crate::fonts::REGULAR))
         }
     };
     block
@@ -542,7 +752,10 @@ fn direct_welcome<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         .map(|shown| &shown.look)
         .filter(|look| Some(look.profile().id.as_str()) == person);
     let mut block = column![
-        ctx.face(Face::new(ctx.header.avatar.as_deref(), &edge.name, 80.0)),
+        ctx.face(
+            Face::new(ctx.header.avatar.as_deref(), &edge.name, 80.0)
+                .group(ctx.header.group_icon.as_ref().map(GroupIcon::as_face)),
+        ),
         Space::new().height(8),
         text(edge.name.as_str())
             .size(32)
@@ -676,36 +889,60 @@ fn direct_welcome<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
 /// Messages on their way: rows the shape of messages, held to the bottom
 /// as the messages will be, each a round face, a name and a line or more.
 pub fn messages_skeleton<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
-    const ROWS: [(f32, &[f32]); 5] = [
-        (92.0, &[380.0, 220.0]),
-        (120.0, &[300.0]),
-        (76.0, &[420.0, 340.0, 160.0]),
-        (104.0, &[260.0]),
-        (88.0, &[360.0, 200.0]),
-    ];
-    let ground = ctx.look.theme.raised;
-    let bone = move |width: f32, height: f32, radius: f32| {
-        container(Space::new())
-            .width(width)
-            .height(height)
-            .style(move |_| rounded(ground, radius))
-    };
-    let mut rows = column![].spacing(22).padding(16).width(Length::Fill);
-    for (name, lines) in ROWS {
-        let mut words = column![bone(name, 12.0, 6.0)]
-            .spacing(8)
-            .padding(Padding::ZERO.top(4));
-        for &line in lines {
-            words = words.push(bone(line, 12.0, 6.0));
-        }
-        rows = rows.push(row![bone(40.0, 40.0, 20.0), words].spacing(16));
+    crate::widgets::motion::skeleton(message_placeholder(ctx.look.theme.raised))
+}
+
+fn message_placeholder(ink: Color) -> impl Fn(&mut iced::Renderer, iced::Rectangle, f32) {
+    use iced::advanced::Renderer as _;
+    move |renderer, bounds, opacity| {
+        const ROWS: [&[f32]; 5] = [
+            &[92.0, 380.0, 220.0],
+            &[120.0, 300.0],
+            &[76.0, 420.0, 340.0, 160.0],
+            &[104.0, 260.0],
+            &[88.0, 360.0, 200.0],
+        ];
+        let height = |lines: &[f32]| 40.0_f32.max(lines.len() as f32 * 20.0 - 4.0);
+        let mut y = bounds.y + bounds.height
+            - 16.0
+            - ROWS.into_iter().map(height).sum::<f32>()
+            - 22.0 * 4.0;
+        renderer.with_layer(bounds, |renderer| {
+            for lines in ROWS {
+                let x = bounds.x + 16.0;
+                crate::widgets::motion::rounded_quad(
+                    renderer,
+                    iced::Rectangle {
+                        x,
+                        y,
+                        width: 40.0,
+                        height: 40.0,
+                    },
+                    20.0,
+                    ink,
+                    opacity,
+                );
+                for (index, &width) in lines.iter().enumerate() {
+                    let width = width.min((bounds.width - 88.0).max(0.0));
+                    if width > 0.0 {
+                        crate::widgets::motion::rounded_quad(
+                            renderer,
+                            iced::Rectangle {
+                                x: x + 56.0,
+                                y: y + 4.0 + 20.0 * index as f32,
+                                width,
+                                height: 12.0,
+                            },
+                            6.0,
+                            ink,
+                            opacity,
+                        );
+                    }
+                }
+                y += height(lines) + 22.0;
+            }
+        });
     }
-    container(rows)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_y(Alignment::End)
-        .clip(true)
-        .into()
 }
 
 /// An empty conversation's opening; while it loads, a skeleton of rows.
@@ -718,11 +955,12 @@ pub(super) fn conversation_start<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Me
     let mut start = column![].spacing(8).padding(24).width(Length::Fill);
     if ctx.state.selected.is_some() && edge.ready {
         if edge.direct {
-            start = start.push(ctx.face(Face::new(
-                ctx.header.avatar.as_deref(),
-                &ctx.header.name,
-                72.0,
-            )));
+            start = start.push(
+                ctx.face(
+                    Face::new(ctx.header.avatar.as_deref(), &ctx.header.name, 72.0)
+                        .group(ctx.header.group_icon.as_ref().map(GroupIcon::as_face)),
+                ),
+            );
         } else {
             let raised = theme.raised;
             let icon = ctx.header.icon.unwrap_or(Icon::Hash);
@@ -740,7 +978,12 @@ pub(super) fn conversation_start<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Me
     } else {
         (format!("Welcome to #{}", edge.name), 28)
     };
-    start = start.push(text(title).size(size).font(BOLD).color(theme.text));
+    start = start.push(
+        text(theme.heading(&title).into_owned())
+            .size(theme.title_size(size as f32))
+            .font(theme.font("headings", BOLD))
+            .color(theme.text),
+    );
     if edge.ready {
         let words = if edge.direct {
             format!("This is the beginning of your messages with {}.", edge.name)
@@ -752,13 +995,33 @@ pub(super) fn conversation_start<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Me
         } else {
             format!("This is the start of #{}. No messages here yet.", edge.name)
         };
-        start = start.push(text(words).color(theme.secondary));
+        start = start.push(
+            text(words)
+                .size(theme.type_size("body", 16.0))
+                .font(theme.font("body", crate::fonts::REGULAR))
+                .color(theme.secondary),
+        );
     }
     container(start)
         .width(Length::Fill)
         .height(Length::Fill)
         .align_y(Alignment::End)
         .into()
+}
+
+/// Whether the first unread message is older than every loaded one, by
+/// Discord's snowflakes.
+fn unread_earlier(
+    state: &yapfast_core::application::AppState,
+    messages: &[Arc<ChatMessage>],
+) -> bool {
+    let order = yapfast_core::discord::item_order;
+    state
+        .first_unread
+        .as_deref()
+        .and_then(order)
+        .zip(messages.first().and_then(|first| order(&first.item)))
+        .is_some_and(|(unread, first)| unread < first)
 }
 
 /// Until the newest message is read, Discord's banner across the top: how
@@ -770,9 +1033,16 @@ pub(super) fn unread_bar<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Mes
     if state.caught_up {
         return None;
     }
-    let index = ctx.lanes.timeline.unread_index(ctx.state)?;
+    let messages = &ctx.lanes.timeline.messages;
+    let label = match ctx.lanes.timeline.unread_index(ctx.state) {
+        Some(index) => unread_label(&messages[index..], state.detached),
+        // Sending from a window of older messages shows the newest, which
+        // can leave the divider above what's loaded: the banner back to it
+        // stays until the conversation is left, as the divider would.
+        None if unread_earlier(state, messages) => unread_label(messages, true),
+        None => return None,
+    };
     let theme = ctx.look.theme;
-    let label = unread_label(&ctx.lanes.timeline.messages[index..], state.detached);
     let ink = theme.on_accent;
     let jump = button(
         container(
@@ -792,15 +1062,19 @@ pub(super) fn unread_bar<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Mes
     .on_press(Message::Timeline(Event::JumpUnread))
     .style(|_, _| button::Style::default());
     let mark = button(
-        row![
-            text("Mark as read")
-                .size(14)
-                .font(SEMIBOLD)
-                .color(ink)
-                .wrapping(text::Wrapping::None),
-            ctx.look.glyph(Icon::MarkRead, 19, ink),
-        ]
-        .spacing(7)
+        container(
+            row![
+                text("Mark as read")
+                    .size(14)
+                    .font(SEMIBOLD)
+                    .color(ink)
+                    .wrapping(text::Wrapping::None),
+                ctx.look.glyph(Icon::MarkRead, 19, ink),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
         .align_y(Alignment::Center),
     )
     .padding(Padding::ZERO.right(23).left(12))
@@ -842,6 +1116,8 @@ pub(super) fn present_bar<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> 
             .size(14)
             .font(SEMIBOLD)
             .color(on_accent)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
             .wrapping(text::Wrapping::None),
     )
     .padding([0, 11])
@@ -850,14 +1126,16 @@ pub(super) fn present_bar<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> 
     .style(crate::controls::lit_style(Some(rest), lit, 8.0));
     let face = row![
         text("You're viewing older messages")
-            .size(14)
-            .font(MEDIUM)
+            .size(theme.type_size("body", 14.0))
+            .font(theme.font("body", MEDIUM))
             .color(words)
             .wrapping(text::Wrapping::None),
         go,
     ]
     .spacing(15)
     .align_y(Alignment::Center);
+    let border = theme.surface_border("toast", 16.0, 1.0, edge);
+    let shadow = theme.surface_shadow("toast", crate::style::pill_shadow());
     container(face)
         .padding(Padding {
             left: 17.0,
@@ -869,9 +1147,20 @@ pub(super) fn present_bar<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> 
         .align_y(Alignment::Center)
         .style(move |_| container::Style {
             background: Some(ground.into()),
-            border: crate::style::edge(edge, 16.0),
-            shadow: crate::style::pill_shadow(),
+            border,
+            shadow,
             ..container::Style::default()
         })
         .into()
+}
+
+/// Whether the message is drawn as a theme's bubble, which takes no row
+/// band under the pointer, as in Slint.
+fn bubbled(ctx: crate::ctx::Ctx<'_>, message: &yapfast_core::chat::ChatMessage) -> bool {
+    message.notice.is_none()
+        && ctx
+            .themes
+            .package_layout(&ctx.look.theme.id)
+            .and_then(|layout| layout.messages)
+            == Some(yapfast_core::themes::layout::MessageStyle::Bubbles)
 }

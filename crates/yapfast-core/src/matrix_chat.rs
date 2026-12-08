@@ -548,6 +548,7 @@ impl Matrix {
                 let _ = events.send(Event::EditResult { room, item, result });
             }
             Command::Forward {
+                request,
                 room,
                 item,
                 target,
@@ -556,6 +557,7 @@ impl Matrix {
             } => {
                 let result = forward(session, open.as_ref(), &room, &item, &target, note).await;
                 let _ = events.send(Event::Forwarded {
+                    request,
                     room: target,
                     result,
                 });
@@ -607,8 +609,8 @@ impl Matrix {
             | Command::SendPoll { .. }
             | Command::EndPoll { .. }
             | Command::Voters { .. } => {}
-            // Yapfast pins only Discord's messages.
-            Command::Pin { .. } => {}
+            // Yapfast pins and suppresses embeds only on Discord's messages.
+            Command::Pin { .. } | Command::SuppressEmbeds { .. } => {}
             // Matrix's attachments have no address, which copying asks for.
             Command::CopyAttachment { .. } => {}
             Command::Delete { room, item } => {
@@ -661,8 +663,13 @@ impl Matrix {
                 let result = save_attachment(client, open.as_ref(), &room, &item, &path).await;
                 let _ = events.send(Event::Saved { room, name, result });
             }
-            Command::ViewImage { room, item, index } => {
-                view_image(client, open, room, item, index, events).await;
+            Command::ViewImage {
+                request,
+                room,
+                item,
+                index,
+            } => {
+                view_image(client, open, request, room, item, index, events).await;
             }
             Command::SaveDraft { room, body } => {
                 if let Ok(id) = OwnedRoomId::try_from(room)
@@ -1106,6 +1113,7 @@ fn load_members(open: &mut OpenRoom, events: &UnboundedSender<Event>) {
                         nameplate: None,
                         style: None,
                         boosting_since: None,
+                        color_end: None,
                     })
                     .collect();
                 sort_members(&mut members);
@@ -1200,7 +1208,10 @@ async fn room_index(client: &Client) -> RoomIndex {
             locked: false,
             join_locked: false,
             read_only: false,
+            can_attach: true,
             reacts: Reacts::Any,
+            voice_limit: None,
+            slowmode: 0,
             slowed: false,
             timed_out_until: None,
             category: String::new(),
@@ -1209,8 +1220,11 @@ async fn room_index(client: &Client) -> RoomIndex {
             person,
             people: vec![],
             ringing: vec![],
+            call_region: None,
             incoming: false,
             avatar: None,
+            group_avatars: None,
+            named: false,
             upload_limit: MAX_ATTACHMENT_BYTES,
             presence: None,
             activity: None,
@@ -1649,6 +1663,7 @@ fn image_source(item: &EventTimelineItem) -> Option<MediaSource> {
 async fn view_image(
     client: &Client,
     open: &mut Option<OpenRoom>,
+    request: u64,
     room: String,
     item: String,
     index: usize,
@@ -1666,6 +1681,7 @@ async fn view_image(
     };
     let (Some(open), Some(source)) = (open.as_mut(), source) else {
         let _ = events.send(Event::Image {
+            request,
             room,
             item,
             index,
@@ -1691,6 +1707,7 @@ async fn view_image(
                 ),
             };
         let _ = events.send(Event::Image {
+            request,
             room,
             item,
             index,
@@ -1954,10 +1971,12 @@ async fn publish_timeline(
                             dimensions,
                             preview_failed: matches!(cached, Some(None)),
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             preview: cached.flatten(),
                             description: None,
                         }];
@@ -1976,10 +1995,12 @@ async fn publish_timeline(
                             preview: None,
                             preview_failed: false,
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             description: None,
                         }];
                     }
@@ -1997,10 +2018,12 @@ async fn publish_timeline(
                             preview: None,
                             preview_failed: false,
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             description: None,
                         }];
                     }
@@ -2018,10 +2041,12 @@ async fn publish_timeline(
                             preview: None,
                             preview_failed: false,
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             description: None,
                         }];
                     }
@@ -2054,6 +2079,7 @@ async fn publish_timeline(
                         author: display_name(&embedded.sender, &embedded.sender_profile),
                         avatar: None,
                         body: summary(&embedded.content),
+                        emoji: Vec::new(),
                         item,
                         color: None,
                         tag: None,
@@ -2063,6 +2089,7 @@ async fn publish_timeline(
                     author: String::new(),
                     avatar: None,
                     body: "The original message could not be loaded.".into(),
+                    emoji: Vec::new(),
                     item,
                     color: None,
                     tag: None,
@@ -2080,6 +2107,7 @@ async fn publish_timeline(
                         author: String::new(),
                         avatar: None,
                         body: "Loading the original message...".into(),
+                        emoji: Vec::new(),
                         item,
                         color: None,
                         tag: None,
@@ -3223,6 +3251,7 @@ mod tests {
             // room, where both decrypt. The deleted message can't be forwarded.
             commands
                 .send(Command::Forward {
+                    request: 1,
                     room: room.clone(),
                     item: original.item.clone(),
                     target: other.to_string(),
@@ -3246,6 +3275,7 @@ mod tests {
             for item in [&reply, &sent.item] {
                 commands
                     .send(Command::Forward {
+                        request: 2,
                         room: room.clone(),
                         item: item.clone(),
                         target: other.to_string(),
@@ -3254,7 +3284,7 @@ mod tests {
                     })
                     .unwrap();
                 receive(&mut events, |event| match event {
-                    Event::Forwarded { room, result } if room == other.as_str() => {
+                    Event::Forwarded { room, result, .. } if room == other.as_str() => {
                         assert_eq!(result, Ok(()));
                         Some(())
                     }

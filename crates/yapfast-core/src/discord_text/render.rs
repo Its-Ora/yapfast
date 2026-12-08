@@ -91,7 +91,12 @@ pub(super) fn found(
     let ordinary = message.system.is_none();
     let timestamp = message.timestamp();
     let (body, mentions) = rendered(discord, server, &message.content);
-    let body = match &message.system {
+    let notice = chat_notice(discord, guild, server, message);
+    let body = match notice
+        .as_ref()
+        .map(|notice| notice.text.as_str())
+        .or(message.system.as_deref())
+    {
         Some(system) => system_body(&author, system),
         None => body,
     };
@@ -108,6 +113,7 @@ pub(super) fn found(
             .style(guild, &message.author_id)
             .map(|style| Arc::new(style.into())),
         color: server.and_then(|server| discord.color(server, &message.author_id)),
+        color_end: server.and_then(|server| discord.gradient(server, &message.author_id)),
         bot: message.bot,
         body,
         author,
@@ -127,8 +133,10 @@ pub(super) fn found(
                 preview: None,
                 preview_failed: false,
                 placement: Placement::Message,
+                from_embed: attachment.from_embed,
                 spoiler: attachment.spoiler,
                 video: attachment.video_url.is_some(),
+                audio: attachment.audio,
                 gif: super::gifs::favorite_gif(attachment),
                 url: Some(
                     attachment
@@ -144,7 +152,7 @@ pub(super) fn found(
         // Shown, not voted in: its author can't end it from here either.
         poll: message.poll.as_ref().map(|poll| chat_poll(poll, false)),
         voice: chat_voice(message),
-        notice: chat_notice(message),
+        notice,
         used: used_command(discord, guild, server, message),
         ..Default::default()
     }
@@ -205,21 +213,80 @@ pub(super) fn chat_voice(message: &Message) -> Option<crate::chat::VoiceMessage>
         })
 }
 
-/// A Discord message's notice, as the timeline marks it.
-pub(super) fn chat_notice(message: &Message) -> Option<crate::chat::Notice> {
+/// A Discord message's notice, as the timeline marks it. `guild` is the
+/// message's server, none in a DM; `server` is that server as far as it's
+/// known, which tells a forum post's renaming from a thread's.
+pub(super) fn chat_notice(
+    discord: &Discord,
+    guild: Option<&str>,
+    server: Option<&yapfast_discord::ready::Server>,
+    message: &Message,
+) -> Option<crate::chat::Notice> {
     use crate::chat::NoticeKind;
     use yapfast_discord::message::Notice;
-    let kind = match message.notice.as_ref()? {
-        Notice::Pinned(id) => NoticeKind::Pinned(id.as_ref().map(|id| format!("d:{id}"))),
-        Notice::Joined => NoticeKind::Joined,
-        Notice::ThreadStarted => NoticeKind::ThreadStarted,
-        Notice::Call => NoticeKind::Call,
-        Notice::PollResult => NoticeKind::PollResult,
+    let group = guild.is_none();
+    let resolve = |target: &Option<(String, String)>| {
+        target.as_ref().map(|(id, fallback)| {
+            let name = discord
+                .name(guild.unwrap_or(yapfast_discord::ready::PRIVATE), id)
+                .unwrap_or_else(|| fallback.clone());
+            (id.clone(), name)
+        })
     };
-    Some(crate::chat::Notice {
-        kind,
-        text: message.system.clone()?,
-    })
+    let (kind, text) = match message.notice.as_ref()? {
+        Notice::Pinned(id) => (
+            NoticeKind::Pinned(id.as_ref().map(|id| format!("d:{id}"))),
+            message.system.clone()?,
+        ),
+        Notice::Joined => (NoticeKind::Joined, message.system.clone()?),
+        Notice::ThreadStarted => (NoticeKind::ThreadStarted, message.system.clone()?),
+        Notice::Call => (NoticeKind::Call, message.system.clone()?),
+        Notice::PollResult => (NoticeKind::PollResult, message.system.clone()?),
+        Notice::RecipientAdd(target) => {
+            let target = resolve(target);
+            let place = if group { "group" } else { "thread" };
+            let text = match target.as_ref() {
+                Some((_, name)) => format!("added {name} to the {place}."),
+                None => format!("added someone to the {place}."),
+            };
+            (NoticeKind::RecipientAdd { target, group }, text)
+        }
+        Notice::RecipientRemove(target) => {
+            let target = resolve(target);
+            let place = if group { "group" } else { "thread" };
+            let text = match target.as_ref() {
+                Some((_, name)) => format!("removed {name} from the {place}."),
+                None => format!("left the {place}."),
+            };
+            (NoticeKind::RecipientRemove { target, group }, text)
+        }
+        // As Discord's client words it: only a group's has a full stop.
+        Notice::ChannelNameChange(name) => {
+            let post = !group
+                && server
+                    .and_then(|server| server.parent(server.channel(&message.channel_id)?))
+                    .is_some_and(|parent| parent.forum.is_some());
+            let text = match (group, post) {
+                (true, _) if name.is_empty() => "removed the custom group name.".to_owned(),
+                (true, _) => format!("changed the group name: {name}."),
+                (false, true) => format!("changed the post title: {name}"),
+                (false, false) => format!("changed the channel name: {name}"),
+            };
+            (
+                NoticeKind::ChannelNameChange {
+                    name: name.clone(),
+                    group,
+                    post,
+                },
+                text,
+            )
+        }
+        Notice::ChannelIconChange => (
+            NoticeKind::ChannelIconChange,
+            "changed the group icon.".to_owned(),
+        ),
+    };
+    Some(crate::chat::Notice { kind, text })
 }
 
 /// What a notice, such as a pin or a call, says: its author's name, then
@@ -358,9 +425,50 @@ pub(super) fn found_in(discord: &Discord, room: &str, messages: &[Message]) -> V
         .collect()
 }
 
+/// This account's recent mentions, as [`found`] shows them, each with its
+/// room: in the server its message says, or with
+/// [`yapfast_discord::ready::PRIVATE`] a DM. A message without a server is
+/// looked up in each server's channels; threads list under their own id.
+/// What calls on this account is worked out as the timeline works it out,
+/// so a reply that pings it counts as well as a mention by name: the
+/// reply's `<@id>` lives in its metadata rather than its text, which the
+/// Mentions tab would otherwise miss.
+pub(super) fn mentioned(discord: &Discord, messages: &[Message]) -> Vec<(String, ChatMessage)> {
+    let snapshot = discord.snapshots().borrow().clone();
+    let me = snapshot.user_id.as_deref().unwrap_or_default();
+    messages
+        .iter()
+        .map(|message| {
+            let guild = message
+                .guild_id
+                .as_deref()
+                .or_else(|| {
+                    snapshot
+                        .servers
+                        .iter()
+                        .find(|server| server.server.channel(&message.channel_id).is_some())
+                        .map(|server| server.id.as_str())
+                })
+                .unwrap_or(yapfast_discord::ready::PRIVATE);
+            let marked = snapshot.servers.iter().find(|server| server.id == guild);
+            let server = marked.map(|marked| &*marked.server);
+            let mut shown = found(discord, server, message);
+            let marks = marked.map(|marked| &*marked.marks);
+            shown.mentions_me = message.names_me(me, marks);
+            shown.replies_to_me = message.replies_to(me);
+            (discord::room_id(guild, &message.channel_id), shown)
+        })
+        .collect()
+}
+
 /// Messages a search found in a server, or with [`yapfast_discord::ready::PRIVATE`]
 /// in DMs, as [`found`] shows them, each with its room.
-pub(super) fn hits_in(discord: &Discord, guild: &str, messages: &[Message]) -> Vec<SearchHit> {
+pub(super) fn hits_in(
+    discord: &Discord,
+    guild: &str,
+    messages: &[Message],
+    threads: &[(String, String, Option<String>)],
+) -> Vec<SearchHit> {
     let snapshot = discord.snapshots().borrow().clone();
     let server = snapshot
         .servers
@@ -372,6 +480,15 @@ pub(super) fn hits_in(discord: &Discord, guild: &str, messages: &[Message]) -> V
         .map(|message| SearchHit {
             room: discord::room_id(guild, &message.channel_id),
             message: found(discord, server, message),
+            thread: threads
+                .iter()
+                .find(|(id, ..)| *id == message.channel_id)
+                .map(|(_, name, parent)| {
+                    let parent = parent
+                        .as_deref()
+                        .map(|parent| discord::room_id(guild, parent));
+                    (name.clone(), parent)
+                }),
         })
         .collect()
 }
@@ -390,7 +507,7 @@ pub(super) fn custom_emoji(message: &Message) -> Vec<CustomEmoji> {
     }
     let reactions = message.reactions.iter().filter_map(|reaction| {
         let (_, id) = reaction.emoji.split_once(':')?;
-        Some((&reaction.key, id))
+        Some((&reaction.key, id, reaction.animated))
     });
     let answers = message
         .poll
@@ -398,24 +515,42 @@ pub(super) fn custom_emoji(message: &Message) -> Vec<CustomEmoji> {
         .flat_map(|poll| &poll.answers)
         .filter_map(|answer| {
             let (key, id) = answer.emoji.as_ref()?;
-            Some((key, id.as_deref()?))
+            Some((key, id.as_deref()?, false))
         });
-    for (key, id) in reactions.chain(answers) {
+    for (key, id, animated) in reactions.chain(answers) {
         if !found.iter().any(|known| known.id == id) {
             found.push(CustomEmoji {
                 text: key.clone(),
                 id: id.to_owned(),
-                animated: false,
+                animated,
                 usable: true,
                 picture: yapfast_discord::ready::custom_emoji(
                     id,
-                    false,
+                    animated,
                     crate::chat::EMOJI_PICTURE_SIZE,
                 ),
             });
         }
     }
     found
+}
+
+/// A reply quote's first line as plain text, with the Discord custom emoji
+/// that appear in it (each once, with its static or animated picture URL).
+pub(super) fn reply_snippet(
+    discord: &Discord,
+    server: Option<&yapfast_discord::ready::Server>,
+    content: &str,
+) -> (String, Vec<CustomEmoji>) {
+    reply_snippet_with(|text| discord.render(server, text), content)
+}
+
+fn reply_snippet_with(
+    render: impl FnOnce(&str) -> String,
+    content: &str,
+) -> (String, Vec<CustomEmoji>) {
+    let hidden = crate::spoiler::hide(content);
+    crate::chat::reply_snippet(&render(&hidden), emoji_in(&hidden))
 }
 
 /// The custom emoji in Discord's markup.
@@ -724,6 +859,7 @@ pub(super) fn chat_profile(
                         name: game.name,
                         icon: game.icon,
                         comment: game.comment,
+                        tags: game.tags,
                     })
                     .collect(),
             })
@@ -906,6 +1042,7 @@ pub(super) fn chat_member(member: ListedMember) -> ChatMember {
         role_icon: member.role_icon,
         presence: Some(discord::presence(member.presence)),
         color: member.color,
+        color_end: member.color_end,
         activity: member.activity,
         activities: member.activities,
         roles: member.roles,
@@ -960,5 +1097,25 @@ mod tests {
             "{}",
             still[0].picture
         );
+    }
+
+    #[test]
+    fn reply_snippets_keep_static_and_animated_custom_emoji_for_the_first_line() {
+        let names = yapfast_discord::message::Names::default();
+        let (body, emoji) = reply_snippet_with(
+            |text| names.render(None, text),
+            "**hi** <:AMkiss:123> <a:party:7> `<:code:5>` ||<:secret:9>||\n<:line2:8>",
+        );
+        // One in code shows its name, as the message's text does.
+        assert_eq!(body, "hi :AMkiss: :party: :code: (spoiler)");
+        assert_eq!(emoji.len(), 2);
+        assert_eq!(emoji[0].text, ":AMkiss:");
+        assert_eq!(emoji[0].id, "123");
+        assert!(!emoji[0].animated);
+        assert!(emoji[0].picture.contains("/emojis/123.png"));
+        assert_eq!(emoji[1].text, ":party:");
+        assert_eq!(emoji[1].id, "7");
+        assert!(emoji[1].animated);
+        assert!(emoji[1].picture.contains("/emojis/7.gif"));
     }
 }

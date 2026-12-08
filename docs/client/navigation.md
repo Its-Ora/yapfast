@@ -5,11 +5,30 @@ badge counts DM mentions and friend
 requests), the DMs with unread messages, a line, then the servers and
 folders, then the "Add a server" tile after the last of them, which opens Join a Server (a plus
 cut from a disc on a raised ground, a step toward the rail's at rest; it has no menu and is
-there while Discord is connected or in the preview). Each tile has its pill at the
-rail's edge (open, pointed at, unread), its mentions in a red badge, a
+there while Discord is connected or in the preview). A message in the DM
+being read (its newest message in view, the window in front) shows neither on
+the rail nor in the DM home's count while its read is on its way to Discord,
+as Discord's client marks it read as it comes; scrolled up, or with the window
+behind another, it shows. A server without an icon shows its
+initials, smaller the more letters it has, as Discord's server list sizes
+them (18 px for one or two, 16 for three). Each tile has its pill at the
+rail's edge (open, pointed at, unread), its mentions in a red badge that
+briefly grows when its count increases, a
 speaker at its top right, and its name in a tooltip;
 a server out of reach in a Discord outage shows faded, its tooltip "Name
-(unavailable in a Discord outage)".
+(unavailable in a Discord outage)". The server's menu offers View Server
+Icon when it has an icon. While a server's invites are paused,
+its tooltip says "Invites paused for this server" under its name, only to
+an account that may Manage Server (`ChatServer::invites_paused_until`,
+which the core leaves empty for anyone else), as Discord's server tooltip
+does; the line is made under the pointer only, which checks when they
+resume.
+On the standard left rail, drag a Discord server onto another server to
+create a folder, or onto an existing folder to add it. The dragged icon
+follows the pointer. An outline
+marks a tile that will take the server, and a line marks an insertion point
+between tiles. Drag a folder by its icon to move it with all its servers.
+Discord saves the resulting folders and order to your account.
 The speaker is green while this account is in a call there, and grey
 while others are in a Discord server's voice channels. It follows
 Discord's server list (GuildMediaStateStore): a screen when someone
@@ -21,7 +40,8 @@ a channel muted itself, not one in a muted category), and aren't
 blocked or ignored. A muted server shows none unless this account is in
 a call there.
 Under the pointer, a server with people in voice has a card for its
-tooltip, made then and only for it: its name, then each busy voice
+tooltip, made then and only for it: its name, the paused invites' line
+when it has one, then each busy voice
 channel's name, by a screen when someone in it shares theirs, else a
 speaker, over its people's overlapping faces, the first four channels
 and six faces each, with how many more. Discord's card puts everyone in
@@ -30,9 +50,34 @@ them.
 A folder opens and closes on a click, its servers on a strip of its
 colour; closed it shows its first four servers' icons, and the speaker
 only for the call this account is in, as Discord's does.
+The icon rail builds rows near the visible area using the height and
+scroll position reported on redraw. The rail reports them even when all
+rows fit, so it can recover a stale viewport when the window reopens or
+a folder closes.
 A right click on a server, a folder or an unread DM opens its menu, the
-one its row in the sidebar opens; a folder's marks its servers read, and
-it has none while they are.
+one its row in the sidebar opens. A folder's starts with Mark folder as
+read, greyed while none of its servers has anything to read, as Discord's;
+while Discord is connected and knows each server's settings, Mute folder
+(the server menu's times beside it, a click on the row itself muting until
+it's turned back on; Unmute folder once all are muted, with when the last
+mute ends) and Notification settings (a level checked when every server
+has it, the switches ticked when every server has them on) change all its
+servers in one request (`place_menus::folder_levels`). Servers lists them
+beside the menu, each saying how it notifies, and a click goes to one; a
+right click on one opens its own choices beside the list
+(`place_menus::server_choices`, `Menu::side`): mute for each time or
+Unmute server, its levels and its two switches, which change that server
+alone and leave the menu open, a level or a switch checked in place.
+Close all folders comes last while a folder is open.
+A middle click on a server or a folder marks it all read, as its menu's
+Mark as read does.
+
+With Peek at channels on (Settings → Messages, `peek_channels`), holding Alt
+alone over a channel or DM row shows its newest messages beside the
+sidebar (`peek.rs`), as found cards, newest at the bottom; the row is asked
+for once the pointer stays on it 120 ms, and letting go of Alt, leaving the
+row or the window losing the focus closes it. The pointer's place is
+followed only while Alt is held with the switch on.
 
 The sidebar's right edge and the member list's left are each a kit
 `Splitter` laid over the panel's edge (`app/view.rs`, `members.rs`): a drag
@@ -42,10 +87,18 @@ a double click unsets it. Everything that places itself by either panel
 reads `sidebar::width`, `members::width` or `conversation::navigation`,
 never the panels' own widths.
 
+The sidebar builds rows near the visible area using the scroll position
+reported on redraw. When the list shrinks, it limits that position to the
+new scroll range before choosing which rows to build. A list that fits
+starts directly below its header and reports a scroll position of zero.
+
 The sidebar (`sidebar/`: its rows' model in `rows.rs`, the top, channels,
 voice and DM rows each a file) shows, on the DM
 home, the search field (which keeps the DMs whose names hold its text,
-and empties as the rail goes elsewhere),
+and empties as the rail goes elsewhere), or with "Search DMs with the
+quick switcher" on (`dm_search_switcher`, off by default) "Find or start a
+conversation", a button drawn as a field that opens the quick switcher, as
+Discord's does,
 Friends and Requests (rows 38 px tall, in the navigation greys), "Direct
 Messages" and each DM with its person's
 presence, the voice channel they're in (a click goes to it, in its
@@ -60,12 +113,22 @@ channel in it, where this account may. A channel's row shows its kind's
 icon, its unread mark at the sidebar's edge, its mentions, and muted or
 locked faint; a forum's row counts its unread posts in a bold number
 where a text channel's mentions go, and its badge the mentions in its posts
-(the row alone: the server's badge counts each post already); a channel's
-row under the pointer or while selected offers Create invite, to that
-channel, for those who may invite; a busy voice channel lists who is in it (the call this
+(the row alone: the server's badge counts each post already). Listed threads
+and forum posts have a curved connector under the parent channel's icon.
+Its 2 px stem starts one pixel below the parent row and spans the gaps
+between threads. The arms are 2 px thick and curve into the stem. The
+last arm ends the stem with a taller outer bend. A channel's row under
+the pointer or while selected offers Create invite, to that
+channel, for those who may invite. A capped Discord voice channel shows
+Discord's limit pill, who is in it against its limit, zero-padded (`03`
+then `04` on a stronger ground), in the subtle ink even when full; not on
+the open channel nor where this account may not connect, a mention badge
+takes its place, and it takes the call's clock's. A busy
+voice channel lists who is in it (the call this
 account is in, in the call's order: this account first; this account in
 the call from another client dimmed until pointed at, without its marks,
-its tooltip "Connected on another client") and how long the
+its tooltip "Connected on another client"; anyone else's, made only under the
+pointer, "In voice for 12m" when Yapfast saw them join) and how long the
 call has gone on, which a timer set for the next whole minute brings up
 to date only while one shows (the same timer as open polls', the
 Activity panel's cards' and Active Now's); under the pointer, a card beside its row names who is there
@@ -90,6 +153,19 @@ that ask first or need more opening their dialog (see
 taller than the window scrolls, kept inside it. A
 DM's menu mutes it for a time and, for its person, offers what their own
 menu does, with Invite to server and Apps in submenus.
+
+While someone else types in a DM or group DM, its row's avatar shows
+Discord's typing badge in place of the status dot (`typing::badge`): the
+status's colour, or online's green for a group DM, as a pill two and a
+half dots wide in the dot's ring, centred on it and reaching past the
+avatar's edge, with the composer strip's three dots pulsing in white
+within. The core keeps those DMs in `AppState::typing_dms` as each typing
+change comes, so a row looks itself up once. A Discord DM's stays as other
+rooms open, and goes with the account when it's switched or signed out. A
+Matrix one's counts only while its room is open, and goes as it closes,
+since Matrix says who types only there. The dots ask for frames only
+while a row shows them, so a DM list nobody types in draws nothing; while
+moving pictures don't play they stand still.
 
 In a Discord server, channels and categories drag to move them
 (`arrange.rs`): each category and
@@ -122,11 +198,16 @@ A server's top: with a banner, the picture with a
 shade over its top and the name and chevron in white on it, the banner
 asked for only while the server is open; Invite people beside the name for
 those who may invite; under it, while the server shows its Boost progress
-bar, the Boost Goal pill (its boosts of 33, filled in pink); and, on a
-server with events or one where this account may create them, the
-"N Events" row, whose menu lists
+bar, the Boost Goal pill (its boosts of 33, filled in pink; in a narrow
+sidebar its count drops "Boosts", then its chevron, before "Boost Goal" is
+cut); then, drawn as channel rows (`sidebar/top.rs`), the Events row on a
+server with events or one where this account may create them, and the
+Server Boosts row for an administrator. Events' menu lists
 each event with "Happening now" or when it starts and where, or "No
-upcoming events" greyed; an event's row does nothing. A verified
+upcoming events" greyed; an event's row does nothing. Server Boosts, and
+Server Boost first in the server's dropdown, open the boosts dialog
+(`sidebar/boosts.rs`): the level, the boosts on a bar to Level 3, what the
+next level takes and each level's perks. A verified
 server's name has Discord's green badge before it
 (`Look::drawn`, an icon in its own colours), a Community server's the
 Community badge, and another at Boost level 1 to 3 has the level, its
@@ -139,11 +220,17 @@ build, a dot instead: the accent in the preview, green online, grey
 offline), the name and status (the username under the
 pointer), with the account's nameplate filling the card (`PlateRow::account`:
 .4 strong, .6 and playing under the pointer, its palette from .1 to .4), and
-the mic, headphones and Settings. The avatar and the name open the
-status's popover once Discord is linked. The mic and headphones mute and
+the mic, headphones and Settings. As Discord's, the buttons keep their
+carets at every width and the name and status are cut with "…" to what
+they leave. The avatar and the name open the
+status's popover once Discord is linked. Right-click the account avatar
+in the dock or click the larger avatar in the popover to open it in the
+image viewer. Without a linked Discord account, clicking the dock avatar
+opens it directly when an image is available. The mic and headphones mute and
 deafen in a call, greyed while it joins or leaves; out of
 one they set whether the next call starts unmuted or deafened. The carets
-beside the mic and headphones open the input and output menus, and a muted
+beside the mic and headphones, or a right click on either, open the input
+and output menus, and a muted
 or deafened one sits on a dark ground with a faint seam before its caret. Settings
 open on the section they last showed (`Window::settings_section`), My
 Account at first. While
@@ -173,6 +260,11 @@ through a file beside it renamed over it (`yapfast_core::layout_file`).
 A key that doesn't read loses
 only itself, and a file that isn't a layout is kept aside as
 `layout.json.unread` rather than overwritten.
+
+A link, a mention or any other way into a conversation in another server
+or the DMs shows that conversation at once, as Discord's client goes
+straight to a link's channel: the channel last open there doesn't show
+on the way, so a forum there isn't read.
 
 Browse Channels (`browse_channels.rs`),
 from the top of a Community server's list, takes the conversation's place:

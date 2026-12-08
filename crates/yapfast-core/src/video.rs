@@ -1,5 +1,6 @@
 //! Video files, through native/video.c: MP4, MOV and WebM, with H264, VP8,
-//! VP9 or AV1 pictures and AAC, Opus, MP3, Vorbis or FLAC sound. Tenor and
+//! VP9, AV1 or HEVC (where `hevcdec` is available) pictures and AAC, Opus,
+//! MP3, Vorbis or FLAC sound. Tenor and
 //! Giphy GIFs reach Discord as MP4s, which Yapfast decodes into an animation as
 //! it does a GIF's frames; [`crate::video_player`] plays the rest.
 
@@ -8,7 +9,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 pub use crate::chat::fit;
 use crate::chat::{Animation, AnimationReader, Picture, Pixels};
@@ -216,7 +217,8 @@ impl<'a> Video<'a> {
 
     /// Decodes up to the next picture or sound, in the order the file has them.
     pub fn decode(&mut self) -> Result<Next> {
-        self.next(true).map(|next| next.expect("pictures come"))
+        self.next(true)?
+            .context("the video decoder stopped before returning a picture, sound or end of file")
     }
 
     /// Decodes up to the next sound, reading past pictures and keeping them
@@ -224,15 +226,19 @@ impl<'a> Video<'a> {
     /// with by a second. None at the end of the sound, or when no more
     /// pictures can be kept.
     pub fn decode_sound(&mut self) -> Result<Option<Option<u64>>> {
-        Ok(self.next(false)?.map(|next| match next {
-            Next::Sound(time) => time,
-            _ => unreachable!("only sound comes"),
-        }))
+        match self.next(false)? {
+            Some(Next::Sound(time)) => Ok(Some(time)),
+            None | Some(Next::End) => Ok(None),
+            Some(Next::Picture(_)) => {
+                bail!("the video decoder returned a picture in audio-only mode")
+            }
+        }
     }
 
     fn next(&mut self, pictures: bool) -> Result<Option<Next>> {
         let mut time_ms = -1;
-        // SAFETY: raw is a live video.
+        // SAFETY: the native decoder owns the live handle in `raw`. It
+        // writes the timestamp through `time_ms` only during this call.
         let got = unsafe { yapfast_video_next(self.raw, &mut time_ms, c_int::from(pictures)) };
         let time = u64::try_from(time_ms).ok();
         match got {
@@ -248,16 +254,21 @@ impl<'a> Video<'a> {
     /// Writes the picture [`Self::decode`] gave last into `rgba` at `width` by
     /// `height`.
     pub fn picture(&mut self, rgba: &mut [u8], width: u32, height: u32) -> Result<()> {
-        if rgba.len() < width as usize * height as usize * 4 || width == 0 || height == 0 {
+        let needed = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if width == 0 || height == 0 || needed.is_none_or(|needed| needed > rgba.len()) {
             bail!(
                 "a {width}×{height} picture doesn't fit {} bytes",
                 rgba.len()
             );
         }
-        // SAFETY: rgba holds `height` rows of `width * 4` bytes.
-        let done = unsafe {
-            yapfast_video_picture(self.raw, rgba.as_mut_ptr(), width as c_int, height as c_int)
-        };
+        let width = c_int::try_from(width).context("picture width exceeds the decoder's range")?;
+        let height =
+            c_int::try_from(height).context("picture height exceeds the decoder's range")?;
+        // SAFETY: the native converter receives a live decoder and an output
+        // slice large enough for all `height` rows of `width * 4` bytes.
+        let done = unsafe { yapfast_video_picture(self.raw, rgba.as_mut_ptr(), width, height) };
         if done < 0 {
             bail!("could not convert the video's picture");
         }
@@ -441,6 +452,8 @@ mod tests {
             "gif-vp9.webm",
             "gif-av1.mp4",
             "gif-animated.avif",
+            #[cfg(hevcdec)]
+            "gif-hevc-10bit.mp4",
         ] {
             let data = fixture(name);
             let picture =
@@ -456,7 +469,14 @@ mod tests {
             assert_eq!(frames[0], *picture.rgba, "{name}");
             // The test pattern moves, so the pictures differ.
             assert_ne!(frames[0], frames[5], "{name}");
-            assert!(picture.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+            assert!(
+                picture
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 255)
+            );
         }
         assert!(decode_animation(b"\0\0\0\x20ftypisom not really", 32, 32).is_none());
     }
@@ -470,6 +490,53 @@ mod tests {
             let alpha = |x: usize, y: usize| frame[(y * 32 + x) * 4 + 3];
             assert!(alpha(4, 9) < 8, "left {}", alpha(4, 9));
             assert!(alpha(28, 9) > 247, "right {}", alpha(28, 9));
+        }
+    }
+
+    #[test]
+    fn applies_video_display_rotation() {
+        fn first(video: &mut Video<'_>, width: u32, height: u32) -> Vec<u8> {
+            loop {
+                if matches!(video.decode().unwrap(), Next::Picture(_)) {
+                    let mut rgba = vec![0; (width * height * 4) as usize];
+                    video.picture(&mut rgba, width, height).unwrap();
+                    return rgba;
+                }
+            }
+        }
+        let data = fixture("video-aac.mp4");
+        for (width, height) in [(160, 90), (32, 18)] {
+            let mut original = Video::open(std::io::Cursor::new(&data), false).unwrap();
+            let pixels = first(&mut original, width, height);
+            for degrees in [90, 180, 270] {
+                let data = fixture(&format!("video-rotate-{degrees}.mp4"));
+                let mut video = Video::open(std::io::Cursor::new(&data), true).unwrap();
+                let (out_width, out_height) = if degrees == 180 {
+                    assert_eq!((video.width, video.height), (160, 90));
+                    (width, height)
+                } else {
+                    assert_eq!((video.width, video.height), (90, 160));
+                    (height, width)
+                };
+                assert_eq!(video.sound, Some((44_100, 2)));
+                let rotated = first(&mut video, out_width, out_height);
+                for y in 0..height {
+                    for x in 0..width {
+                        // The metadata angle is counterclockwise.
+                        let (rx, ry) = match degrees {
+                            90 => (y, width - 1 - x),
+                            180 => (width - 1 - x, height - 1 - y),
+                            270 => (height - 1 - y, x),
+                            _ => unreachable!(),
+                        };
+                        let from = ((y * width + x) * 4) as usize;
+                        let to = ((ry * out_width + rx) * 4) as usize;
+                        assert_eq!(&rotated[to..to + 4], &pixels[from..from + 4]);
+                    }
+                }
+                video.seek(0).unwrap();
+                assert_eq!(first(&mut video, out_width, out_height), rotated);
+            }
         }
     }
 
@@ -511,6 +578,8 @@ mod tests {
             ("gif-av1-12bit.mp4", "gif-h264.mp4", 3.0),
             ("gif-vp9-10bit.webm", "gif-h264.mp4", 3.0),
             ("gif-h264-10bit.mp4", "gif-h264.mp4", 3.0),
+            #[cfg(hevcdec)]
+            ("gif-hevc-10bit.mp4", "gif-h264.mp4", 3.0),
             ("gif-h264-422.mp4", "gif-h264.mp4", 8.0),
             ("gif-h264-444.mp4", "gif-h264.mp4", 12.0),
             ("gif-vp9-422.webm", "gif-h264-422.mp4", 3.0),
@@ -555,8 +624,12 @@ mod tests {
 
     #[test]
     fn plays_pictures_and_sound_and_moves_back() {
-        for (name, rate, channels) in [("video-aac.mp4", 44_100, 2), ("video-opus.webm", 48_000, 1)]
-        {
+        for (name, rate, channels) in [
+            ("video-aac.mp4", 44_100, 2),
+            ("video-opus.webm", 48_000, 1),
+            #[cfg(hevcdec)]
+            ("video-hevc-opus.mp4", 48_000, 8),
+        ] {
             let data = fixture(name);
             let mut video = Video::open(std::io::Cursor::new(&data[..]), true).unwrap();
             assert_eq!((video.width, video.height), (160, 90), "{name}");

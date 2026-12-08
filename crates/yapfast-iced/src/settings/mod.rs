@@ -17,11 +17,29 @@
 //! do.
 
 mod appearance;
+mod catalog;
+pub use catalog::{Card, Found, Key};
+mod desktop_icons;
+mod font;
 pub mod keybinds;
 mod pages;
+#[cfg(test)]
+pub use pages::AccountEvent;
+pub(crate) mod theme_creator;
+mod theme_keys;
+pub(crate) mod theme_marketplace;
+mod theme_page;
+pub use theme_keys::ThemeKey;
+pub use theme_page::trial_banner;
 pub mod updates;
 
-pub use pages::message_size;
+#[cfg(test)]
+pub use pages::AppsEvent;
+#[cfg(test)]
+pub use pages::sounds::Event as SoundsEvent;
+pub use pages::{
+    block_game, entrance_pictures, message_size, open_detected_games_menu, system_motion,
+};
 pub mod voice;
 
 use crate::widgets::scroll_view;
@@ -36,6 +54,7 @@ use crate::{
     app::Message,
     controls::{self, bar},
     ctx::{self, Ctx, Cx, Focus, Request, Screen},
+    desktop::Autostart,
     fonts::BOLD,
     form,
     pictures::Icon,
@@ -46,12 +65,27 @@ use crate::{
 
 use appearance::Editor;
 #[cfg(test)]
-pub use appearance::Event as ThemeEvent;
+pub(crate) use appearance::{COLOUR_CODE as THEME_COLOUR_CODE, Event as ThemeEvent};
+pub(crate) use font::FontEvent;
 
 /// What a theme editor's change sends.
 #[cfg(test)]
 pub fn appearance_event(event: ThemeEvent) -> Message {
-    Message::Settings(Event::Theme(event))
+    crate::app::settings(Event::Theme(event))
+}
+
+/// What a preference's change sends.
+#[cfg(test)]
+pub fn pref_message(pref: Pref) -> Message {
+    crate::app::settings(Event::Pref(pref))
+}
+#[cfg(test)]
+pub(crate) use pages::Pref;
+
+/// What a Font event sends.
+#[cfg(test)]
+pub fn font_message(event: FontEvent) -> Message {
+    crate::app::settings(Event::Font(event))
 }
 
 /// How far the card sits in from the window's edges, and the sections'
@@ -61,22 +95,57 @@ const NAV: f32 = 266.0;
 /// A section's row in the column, the page's header over it.
 const NAV_ROW: f32 = 40.0;
 const HEADER: f32 = 48.0;
-/// The search's field, and the page's scrollable.
+/// The theme editor's column, wider than a page's, and Profiles', which has
+/// its preview beside the form.
+const EDITOR_COLUMN: f32 = 960.0;
+
+/// The search's field, the page's scrollable, and the row a search led
+/// to.
 pub const SEARCH: &str = "settings-search";
 const PAGE: &str = "settings-page";
+const FOUND: &str = "settings-found";
+/// A page's room over its first card, and over a found row scrolled to.
+const PAGE_TOP: f32 = 24.0;
+/// A dropdown at a row's end.
+const END: f32 = 200.0;
+
+/// The authorized apps' icons, while Connected Apps shows.
+pub fn connected_apps_pictures(app: &crate::app::App) -> Vec<String> {
+    let open = app
+        .win
+        .settings
+        .get()
+        .is_some_and(|settings| settings.section() == Section::ConnectedApps);
+    if !open {
+        return Vec::new();
+    }
+    app.client
+        .state()
+        .connected_apps
+        .apps
+        .iter()
+        .filter_map(|app| app.icon.clone())
+        .collect()
+}
 
 /// One of Settings' sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Account,
+    Profiles,
     Voice,
     Messages,
+    LanguageTime,
+    Accessibility,
     Notifications,
     Discord,
     Sounds,
     Advanced,
     Appearance,
+    Themes,
+    Window,
     Games,
+    ConnectedApps,
     Keybinds,
     About,
 }
@@ -94,14 +163,20 @@ impl Section {
     fn title(self) -> &'static str {
         match self {
             Section::Account => "My Account",
+            Section::Profiles => "Profiles",
             Section::Voice => "Voice & Video",
             Section::Messages => "Messages",
+            Section::LanguageTime => "Language & Time",
+            Section::Accessibility => "Accessibility",
             Section::Notifications => "Notifications",
             Section::Discord => "Discord",
             Section::Sounds => "Sounds",
             Section::Advanced => "Advanced",
             Section::Appearance => "Appearance",
+            Section::Themes => "Themes",
+            Section::Window => "Window",
             Section::Games => "Game Activity",
+            Section::ConnectedApps => "Connected Apps",
             Section::Keybinds => "Keybinds",
             Section::About => "About",
         }
@@ -110,24 +185,40 @@ impl Section {
     fn icon(self) -> Icon {
         match self {
             Section::Account => Icon::User,
+            Section::Profiles => Icon::UserPen,
             Section::Voice => Icon::Mic,
             Section::Messages => Icon::MessageCircle,
+            Section::LanguageTime => Icon::Clock,
+            Section::Accessibility => Icon::Accessibility,
             Section::Notifications => Icon::Bell,
             Section::Discord => Icon::Discord,
             Section::Sounds => Icon::Volume,
             Section::Advanced => Icon::Settings,
             Section::Appearance => Icon::Palette,
+            Section::Themes => Icon::Brush,
+            Section::Window => Icon::Maximize,
             Section::Games => Icon::Play,
+            Section::ConnectedApps => Icon::Chain,
             Section::Keybinds => Icon::Keyboard,
             Section::About => Icon::Help,
         }
     }
 }
 
-/// The column's groups and their sections, as Discord's settings group
-/// them.
-const GROUPS: [(&str, &[Section]); 3] = [
-    ("Account", &[Section::Account]),
+/// The column's groups and their sections: the account and what Discord
+/// keeps for it, how the app behaves, how it looks, and the computer's
+/// side of it.
+const GROUPS: [(&str, &[Section]); 4] = [
+    (
+        "Account",
+        &[
+            Section::Account,
+            Section::Profiles,
+            Section::Discord,
+            Section::ConnectedApps,
+            Section::Games,
+        ],
+    ),
     (
         "Experience",
         &[
@@ -135,29 +226,39 @@ const GROUPS: [(&str, &[Section]); 3] = [
             Section::Messages,
             Section::Notifications,
             Section::Sounds,
-            Section::Appearance,
+            Section::Keybinds,
+            Section::Accessibility,
+            Section::LanguageTime,
         ],
     ),
     (
-        "App Settings",
-        &[
-            Section::Discord,
-            Section::Games,
-            Section::Keybinds,
-            Section::Advanced,
-            Section::About,
-        ],
+        "Look and feel",
+        &[Section::Appearance, Section::Themes, Section::Window],
     ),
+    ("System", &[Section::Advanced, Section::About]),
 ];
 
 /// Which dropdown is open, at most one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drop {
+    LogLevel,
+    Animations,
     Microphone,
     Speaker,
     Camera,
     Entrance,
     Start,
+    ThemeImport,
+    FontSmoothing,
+    NoiseSuppression,
+    NoiseStrength,
+    Language,
+    DateFormat,
+    Submenus,
+    Performance,
+    SoundSet,
+    /// The server whose profile Profiles edits.
+    ProfileServer,
     /// A keybind's action, by its row.
     Keybind(usize),
 }
@@ -168,34 +269,73 @@ pub struct Settings {
     pub section: Option<Section>,
     pub query: String,
     pub open: Option<Drop>,
+    /// The setting whose longer explanation shows, the one a search led
+    /// to, which its row shows until another page does, and the folded
+    /// cards that are open.
+    pub more: Option<Key>,
+    pub found: Option<Found>,
+    pub folds: Vec<Card>,
+    theme_filter: appearance::ThemeFilter,
     /// The version was copied a moment ago, which the stamp and About say.
     pub copied: bool,
-    /// Appearance's theme editor while it's open, and the theme as edited,
+    /// Themes' editor while it's open, and the theme as edited,
     /// which the window shows meanwhile.
     pub editor: Option<Editor>,
+    /// How the last theme import or export went, under Appearance's title,
+    /// and whether it failed.
+    pub theme_note: Option<(String, bool)>,
+    /// The Slint build's guided, step-based creator. The palette editor above
+    /// remains available as the legacy Advanced fallback while this flow is
+    /// being ported.
+    pub creator: Option<theme_creator::Creator>,
+    /// Installed themes, marketplace, URL fetch and protected review state.
+    pub marketplace: theme_marketplace::Marketplace,
     preview: Option<Theme>,
+    icons: Option<desktop_icons::Icons>,
     /// Voice's state while it shows: the push-to-talk key being recorded,
     /// the camera being tried, the gate's meter, the entrance sounds.
     pub voice: voice::Voice,
+    /// The source menu, file picker, and preview in Sounds.
+    sound_editor: pages::sounds::Editor,
+    /// What Appearance's Font says of the files just chosen that didn't
+    /// load, until the next change; none shows the standing note
+    /// (`custom_font::note`).
+    pub font_note: Option<String>,
     /// Game Activity's draft of a game.
     pub game: pages::GameDraft,
     /// The keybind being recorded, and the keys pressed so far.
     pub record: Option<keybinds::Recording>,
-    /// How many people blocked the Discord page lists.
+    /// Connected Apps' search and the app opened there.
+    pub apps: pages::AppsView,
+    /// How many blocked or ignored accounts the Discord page lists.
     pub blocked_shown: usize,
     /// Fork: the Discord page lists those blocked only once asked to.
     pub blocked_open: bool,
+    pub ignored_shown: usize,
+    /// The "Change your username" dialog over My account, while open.
+    pub username_draft: Option<pages::UsernameDraft>,
     /// What the desktop says of starting at sign-in and Discord's links,
     /// read as Settings opens and after each change.
     pub platform: Platform,
+    logs: Option<Result<String, String>>,
+    /// Profiles' tab and its bar's shake.
+    profiles: pages::profiles::Profiles,
 }
 
 /// Starting at sign-in and opening Discord's links here, where the build and
 /// the desktop can: none where they can't.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Platform {
-    pub autostart: Option<bool>,
+    pub autostart: Option<Autostart>,
     pub discord_links: Option<bool>,
+}
+
+fn read_logs(root: &std::path::Path) -> Result<String, String> {
+    match yapfast_core::logging::recent(root) {
+        Ok(logs) => Ok(logs),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("Could not read the log: {error}")),
+    }
 }
 
 impl Settings {
@@ -214,16 +354,43 @@ pub enum Event {
     Search(String),
     /// A dropdown opened or closed.
     Drop(Drop),
+    /// A setting's info button: its longer explanation shows or goes.
+    More(Key),
+    /// A folded card's title: it opens or closes.
+    Fold(Card),
+    /// A card's Reset: its settings go back to their defaults.
+    Reset(Card),
+    /// A search's result: its page opens at the setting or shortcut,
+    /// which shows found; then how far down the page its row is, to
+    /// scroll there.
+    Jump(Found),
+    Reveal(f32),
+    /// A search's result that isn't a row: its page opens, on its tab
+    /// (its place in [`catalog::PLACES`]).
+    Place(usize),
     CopyVersion,
     CopiedDone,
+    LogTick,
+    ClearLogs,
+    CopyLogs,
     EditProfile,
+    /// Profiles' tabs, server list and bar.
+    Profiles(pages::profiles::ProfilesEvent),
     /// A preference changed: see [`pages::Pref`].
     Pref(pages::Pref),
+    Sounds(pages::sounds::Event),
     /// My Account's and the Discord page's buttons.
     Account(pages::AccountEvent),
     Game(pages::GameEvent),
+    /// Connected Apps' buttons, switches and search.
+    Apps(pages::AppsEvent),
     Voice(voice::Event),
     Theme(appearance::Event),
+    DesktopIcon(desktop_icons::Event),
+    /// Appearance's Font: choosing the font files, removing one, going back
+    /// to DM Sans.
+    Font(FontEvent),
+    Marketplace(theme_marketplace::Event),
     /// Recording a keybind starts or stops: push to talk's or a row's.
     Record(keybinds::Target, bool),
     /// A key went down or up, or the window lost the focus, while one is
@@ -232,6 +399,8 @@ pub enum Event {
     Keybind(keybinds::Event),
     /// Advanced's Restart Yapfast, after the GPU setting changed.
     Restart,
+    /// Tab, Shift+Tab, Enter or Space on Settings → Themes.
+    ThemeKey(ThemeKey),
 }
 
 impl Settings {
@@ -244,25 +413,63 @@ impl Settings {
         cx.request(Request::Focus(Focus::Nobody));
         let mut settings = Self {
             blocked_shown: pages::BLOCKED_STEP,
+            ignored_shown: pages::BLOCKED_STEP,
             ..Self::default()
         };
+        // Installed shows its themes as cards until the list is chosen.
+        settings.marketplace.gallery = true;
         settings.read_platform_choices(cx);
         settings
     }
 
-    /// Shows a section: leaving Appearance cancels the theme being edited,
+    /// Shows a section: leaving Themes cancels the theme being edited,
     /// leaving Voice stops what it ran; Voice & video also lists the
     /// devices again.
     pub fn show(&mut self, section: Section, cx: &mut Cx<'_>) -> Task<Message> {
         let before = self.section;
+        // Profiles with changes isn't left: its bar shakes instead.
+        if before == Some(Section::Profiles)
+            && section != Section::Profiles
+            && let Some(refused) = self.refuse_leaving(cx)
+        {
+            return refused;
+        }
         self.section = Some(section);
         self.open = None;
+        self.more = None;
+        // A page shown ends a search; a search's result is found again
+        // after (`Self::jump`).
+        self.query.clear();
+        self.found = None;
         self.record = None;
+        self.logs = (section == Section::Advanced).then(|| read_logs(cx.client.root()));
         if let Some(before) = before.filter(|before| *before != section) {
             leave_new(cx, before);
         }
-        if before == Some(Section::Appearance) && section != Section::Appearance {
+        if before == Some(Section::Profiles) && section != Section::Profiles {
+            self.leave_profiles(cx);
+        }
+        if section == Section::Profiles && before != Some(Section::Profiles) {
+            self.enter_profiles(cx);
+        }
+        if before == Some(Section::Sounds) && section != Section::Sounds {
+            self.sound_editor = Default::default();
+        }
+        // The soundboard's sounds, for the entrance sound's choice.
+        if section == Section::Sounds
+            && before != Some(Section::Sounds)
+            && discord_linked(cx.state())
+        {
+            cx.dispatch(Action::LoadSoundCatalog);
+        }
+        if before == Some(Section::Themes) && section != Section::Themes {
             self.cancel_theme(cx);
+        }
+        if before == Some(Section::Window) && section != Section::Window {
+            self.icons = None;
+        }
+        if section == Section::Window && before != Some(Section::Window) {
+            self.icons = desktop_icons::Icons::new(cx.client.root(), &cx.layout.prefs);
         }
         if before == Some(Section::Voice) && section != Section::Voice {
             self.end_mic_test(cx);
@@ -270,6 +477,9 @@ impl Settings {
         }
         if section == Section::Voice && before != Some(Section::Voice) {
             self.enter_voice(cx);
+        }
+        if section == Section::ConnectedApps && before != Some(Section::ConnectedApps) {
+            cx.dispatch(yapfast_core::application::Action::LoadConnectedApps);
         }
         cx.touch();
         // Another page starts at its top.
@@ -279,15 +489,98 @@ impl Settings {
         )
     }
 
+    /// Opens the page `found` is on at its row, which shows found: a
+    /// setting's folded card opens, Themes goes to Installed, where its
+    /// settings are, and the page scrolls to the row once it's laid out.
+    fn jump(&mut self, found: Found, cx: &mut Cx<'_>) -> Task<Message> {
+        self.query.clear();
+        if let Found::Setting(key) = found {
+            let card = key.card();
+            if card.folds() && !self.folds.contains(&card) {
+                self.folds.push(card);
+            }
+        }
+        let section = found.section();
+        let mut shown = self.show(section, cx);
+        // Profiles with changes isn't left.
+        if self.section != Some(section) {
+            return shown;
+        }
+        if section == Section::Themes {
+            let installed = appearance::Event::Tab(theme_marketplace::Tab::Installed);
+            shown = shown.chain(self.update(Event::Theme(installed), cx));
+        }
+        self.found = Some(found);
+        shown.chain(
+            iced::advanced::widget::operate(Find {
+                content: None,
+                row: None,
+            })
+            .map(|offset| crate::app::settings(Event::Reveal(offset))),
+        )
+    }
+
+    /// Opens the page a [`catalog::Place`] is on, on its tab.
+    fn place(&mut self, place: usize, cx: &mut Cx<'_>) -> Task<Message> {
+        let Some(place) = catalog::PLACES.get(place) else {
+            return Task::none();
+        };
+        let shown = self.show(place.section, cx);
+        match place.tab {
+            Some(tab) if self.section == Some(place.section) => {
+                shown.chain(self.update(Event::Theme(appearance::Event::Tab(tab)), cx))
+            }
+            _ => shown,
+        }
+    }
+
     pub fn update(&mut self, event: Event, cx: &mut Cx<'_>) -> Task<Message> {
         match event {
             Event::Open(section) => return self.show(section, cx),
             // The root opens them on the section kept, open or not.
             Event::Reopen => {}
-            Event::Close => cx.request(Request::Close(Screen::Settings)),
+            Event::Close => {
+                // Profiles with changes isn't closed: its bar shakes.
+                if let Some(refused) = self.refuse_leaving(cx) {
+                    return refused;
+                }
+                cx.request(Request::Close(Screen::Settings));
+            }
             Event::Search(query) => self.query = query,
+            Event::More(key) => self.more = (self.more != Some(key)).then_some(key),
+            Event::Fold(card) => match self.folds.iter().position(|open| *open == card) {
+                Some(at) => {
+                    self.folds.remove(at);
+                }
+                None => self.folds.push(card),
+            },
+            Event::Reset(card) => {
+                let events: Vec<Event> = catalog::keys(card)
+                    .flat_map(|key| catalog::restore(key, cx.layout, cx.state()))
+                    .collect();
+                let tasks: Vec<Task<Message>> = events
+                    .into_iter()
+                    .map(|event| self.update(event, cx))
+                    .collect();
+                return Task::batch(tasks);
+            }
+            Event::Jump(found) => return self.jump(found, cx),
+            Event::Place(place) => return self.place(place, cx),
+            Event::Reveal(offset) => {
+                if offset.is_finite() {
+                    return iced::widget::operation::scroll_to(
+                        iced::widget::Id::new(PAGE),
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: offset },
+                    );
+                }
+            }
             Event::Drop(drop) => {
                 self.open = (self.open != Some(drop)).then_some(drop);
+                if self.open.is_some()
+                    && let Some(editor) = self.editor.as_mut()
+                {
+                    editor.picker = None;
+                }
                 // What opened may show pictures, such as the entrance
                 // sounds' soundboard.
                 cx.touch();
@@ -298,19 +591,88 @@ impl Settings {
                     iced::clipboard::write(cx.build.summary.clone()),
                     crate::after(
                         std::time::Duration::from_secs(2),
-                        Message::Settings(Event::CopiedDone),
+                        crate::app::settings(Event::CopiedDone),
                     ),
                 ]);
             }
             Event::CopiedDone => self.copied = false,
+            Event::LogTick => {
+                if let Some(Ok(current)) = &self.logs {
+                    let result = read_logs(cx.client.root());
+                    if result.as_ref().ok() != Some(current) {
+                        self.logs = Some(result);
+                        cx.touch();
+                    }
+                }
+            }
+            Event::ClearLogs => {
+                self.logs = Some(
+                    yapfast_core::logging::clear(cx.client.root())
+                        .map(|()| String::new())
+                        .map_err(|error| format!("Could not clear the log: {error}")),
+                );
+                cx.touch();
+            }
+            Event::CopyLogs => {
+                if let Some(Ok(logs)) = &self.logs {
+                    return iced::clipboard::write(logs.clone());
+                }
+            }
             // Settings close as the editor opens (`profile::editor::follow`).
-            Event::EditProfile => cx.dispatch(Action::EditProfile),
+            Event::EditProfile => {
+                // It replaces the page's editor, which changes would be lost to.
+                if let Some(refused) = self.refuse_leaving(cx) {
+                    return refused;
+                }
+                cx.dispatch(Action::EditProfile);
+            }
+            Event::Profiles(event) => return self.profiles_event(event, cx),
             Event::Restart => cx.request(Request::Restart),
             Event::Pref(pref) => self.pref(pref, cx),
-            Event::Account(event) => self.account_event(event, cx),
-            Event::Game(event) => self.game_event(event, cx),
+            Event::Sounds(event) => return self.sound_event(event, cx),
+            Event::Account(event) => {
+                let editing = matches!(event, pages::AccountEvent::EditUsername);
+                self.account_event(event, cx);
+                if editing {
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        pages::USERNAME_FIELD,
+                    ));
+                }
+            }
+            Event::Game(event) => return self.game_event(event, cx),
+            Event::Apps(event) => self.apps_event(event, cx),
             Event::Voice(event) => self.voice_event(event, cx),
-            Event::Theme(event) => self.theme_event(event, cx),
+            Event::DesktopIcon(event) => return self.desktop_icon_event(event, cx),
+            Event::ThemeKey(key) => return self.theme_key(key, cx),
+            Event::Theme(event) => {
+                // A click puts the keys back where they were before Tab.
+                self.marketplace.focus = None;
+                let task = self.theme_event(event, cx);
+                if self.section != Some(Section::Window) {
+                    self.icons = None;
+                }
+                return task;
+            }
+            Event::Marketplace(event) => {
+                self.marketplace.focus = None;
+                let runtime = cx.client.shared_runtime();
+                let root = cx.client.root().to_owned();
+                let task = self
+                    .marketplace
+                    .update(event, runtime, &root, cx.layout, cx.themes)
+                    .map(|event| crate::app::settings(Event::Marketplace(event)));
+                self.marketplace.installed.take();
+                if std::mem::take(&mut self.marketplace.theme_applied) {
+                    cx.request(Request::ThemeApplied);
+                    cx.touch();
+                }
+                if std::mem::take(&mut self.marketplace.theme_changed) {
+                    cx.request(Request::Changed(ctx::Pref::Theme));
+                    cx.touch();
+                }
+                return task;
+            }
+            Event::Font(event) => return self.font_event(event, cx),
             Event::Record(target, on) => self.record(target, on),
             Event::Heard(heard) => self.heard(heard, cx),
             Event::Keybind(event) => self.keybind_event(event, cx),
@@ -318,16 +680,29 @@ impl Settings {
         Task::none()
     }
 
-    /// Escape closes an open dropdown, stops recording a key, then closes
-    /// Settings.
-    pub fn escape(&mut self, cx: &mut Cx<'_>) {
+    /// Escape closes an open dropdown or colour picker, stops recording a
+    /// key, closes the username dialog, then closes Settings.
+    pub fn escape(&mut self, cx: &mut Cx<'_>) -> Task<Message> {
         if self.open.take().is_some() {
-            return;
+            return Task::none();
+        }
+        if self.username_draft.is_some() {
+            self.account_event(pages::AccountEvent::CancelUsername, cx);
+            return Task::none();
+        }
+        if let Some(editor) = self.editor.as_mut()
+            && editor.picker.take().is_some()
+        {
+            return Task::none();
         }
         if self.record.take().is_some() {
-            return;
+            return Task::none();
+        }
+        if let Some(refused) = self.refuse_leaving(cx) {
+            return refused;
         }
         cx.request(Request::Close(Screen::Settings));
+        Task::none()
     }
 
     /// A preference others show changed: Voice's gate meter follows the
@@ -341,17 +716,40 @@ impl Settings {
     /// The theme the window shows while the editor is open: the theme as
     /// edited, kept nowhere.
     pub fn preview(&self) -> Option<&Theme> {
-        self.preview.as_ref()
+        self.marketplace.protected_theme().or(self.preview.as_ref())
+    }
+
+    /// Lets go of the draft previewed, as Ctrl+Shift+T does. The editor or
+    /// creator stays open on it.
+    pub fn drop_preview(&mut self) {
+        self.preview = None;
+    }
+
+    /// Whether a theme's review is open, which shows in the stock look.
+    pub fn protected(&self) -> bool {
+        self.marketplace.protected_theme().is_some()
     }
 
     /// Reads what the desktop says of starting at sign-in and Discord's
-    /// links, for Advanced. A Discord build only offers the links.
-    fn read_platform_choices(&mut self, cx: &Cx<'_>) {
+    /// links, for Advanced. A Discord build only offers the links. A startup
+    /// entry that's on says whether Yapfast starts minimized, which is kept
+    /// for when it's turned on again, after Task Manager or the installer
+    /// changed it too.
+    fn read_platform_choices(&mut self, cx: &mut Cx<'_>) {
         let desktop = crate::desktop::desktop();
         self.platform = Platform {
             autostart: desktop.autostart(),
             discord_links: desktop.discord_links(cx.client.root()),
         };
+        let minimized = match self.platform.autostart {
+            Some(Autostart::Tray) => true,
+            Some(Autostart::Window) => false,
+            Some(Autostart::Off) | None => return,
+        };
+        if cx.layout.prefs.start_minimized != minimized {
+            cx.layout.prefs.start_minimized = minimized;
+            cx.keep("start_minimized", minimized);
+        }
     }
 }
 
@@ -363,10 +761,14 @@ impl Closes for Settings {
     /// and the key's recording go with its state, and linking Discord from
     /// its page stops.
     fn close(&mut self, cx: &mut Cx<'_>, why: Why) {
+        self.sound_editor = Default::default();
         // The mic test's call hears again, muted as it was.
         self.end_mic_test(cx);
         if let Some(section) = self.section {
             leave_new(cx, section);
+        }
+        if self.section == Some(Section::Profiles) {
+            self.leave_profiles(cx);
         }
         if self.preview.is_some() {
             cx.request(Request::Changed(ctx::Pref::Theme));
@@ -379,6 +781,49 @@ impl Closes for Settings {
         if why != Why::Window {
             cx.request(Request::Focus(Focus::Default));
         }
+    }
+}
+
+/// Finds how far down the page the row a search led to is: the row's top
+/// from the page's, less the page's own room over its first card. Not a
+/// number when either isn't there.
+struct Find {
+    content: Option<f32>,
+    row: Option<f32>,
+}
+
+impl iced::advanced::widget::Operation<f32> for Find {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<f32>),
+    ) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::widget::Id>,
+        _bounds: iced::Rectangle,
+        content: iced::Rectangle,
+        _translation: iced::Vector,
+        _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&iced::widget::Id::new(PAGE)) {
+            self.content = Some(content.y);
+        }
+    }
+
+    fn container(&mut self, id: Option<&iced::widget::Id>, bounds: iced::Rectangle) {
+        if id == Some(&iced::widget::Id::new(FOUND)) {
+            self.row = Some(bounds.y);
+        }
+    }
+
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<f32> {
+        iced::advanced::widget::operation::Outcome::Some(match (self.content, self.row) {
+            (Some(content), Some(row)) => (row - content - PAGE_TOP).max(0.0),
+            _ => f32::NAN,
+        })
     }
 }
 
@@ -411,6 +856,47 @@ struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
+    /// A dropdown for a row's end.
+    fn end_dropdown(
+        self,
+        drop: Drop,
+        options: &[&str],
+        current: usize,
+        pick: impl Fn(usize) -> Message + 'a,
+    ) -> Element<'a, Message> {
+        self.end_choice(drop, options, current, END, true, pick)
+    }
+
+    /// A dropdown for a row's end, `width` wide, greyed while its setting
+    /// rests.
+    fn end_choice(
+        self,
+        drop: Drop,
+        options: &[&str],
+        current: usize,
+        width: f32,
+        enabled: bool,
+        pick: impl Fn(usize) -> Message + 'a,
+    ) -> Element<'a, Message> {
+        crate::form::dropdown(
+            options.iter().map(|option| (*option).to_owned()).collect(),
+            Some(current),
+            self.s.open == Some(drop),
+            crate::app::settings(Event::Drop(drop)),
+            pick,
+        )
+        .width(width)
+        .enabled(enabled)
+        .view(self.cx.look)
+    }
+
+    /// A slider for a row's end: its track, then its value.
+    fn end_slider(self, slider: crate::controls::Slider<'a, Message>) -> Element<'a, Message> {
+        container(slider.inline().view(self.cx.look.theme))
+            .width(form::ROW_END)
+            .into()
+    }
+
     /// Whether the setting `key` is new to this person, for its NEW tag.
     fn fresh(self, key: &str) -> bool {
         new_tags::key_new(
@@ -424,34 +910,265 @@ impl<'a> Page<'a> {
         discord_linked(self.cx.state)
     }
 
+    /// `key`'s row as the table has it: its name, what it does, the
+    /// longer explanation behind its info button, its NEW tag, and
+    /// whether a search led to it. The page gives it its control.
+    fn row(self, key: Key) -> form::Row<'a, Message> {
+        let entry = key.entry();
+        let found = self.s.found == Some(Found::Setting(key));
+        let row = form::setting(entry.label)
+            .hint(entry.hint)
+            .more(
+                entry.more,
+                self.s.more == Some(key),
+                crate::app::settings(Event::More(key)),
+            )
+            .fresh(key.tag().is_some_and(|tag| self.fresh(tag)))
+            .found(found);
+        if found { row.id(FOUND) } else { row }
+    }
+
+    /// `key`'s row with a switch that sends `message`; without one it
+    /// can't change.
+    fn switch(self, key: Key, on: bool, message: Option<Message>) -> form::Row<'a, Message> {
+        self.row(key).switch(self.cx.look.theme, on, message)
+    }
+
+    /// A card as the table has it: its title, Reset at the title's end
+    /// while one of its settings isn't at its default, and for a folded
+    /// card its title opening and closing it, with a dot while something
+    /// in it was changed.
+    fn card(self, card: Card) -> form::Section<'a, Message> {
+        self.card_actions(card, None)
+    }
+
+    /// A [`Self::card`] with a button of its own before Reset.
+    fn card_with(
+        self,
+        card: Card,
+        action: impl Into<Element<'a, Message>>,
+    ) -> form::Section<'a, Message> {
+        self.card_actions(card, Some(action.into()))
+    }
+
+    fn card_actions(
+        self,
+        card: Card,
+        own: Option<Element<'a, Message>>,
+    ) -> form::Section<'a, Message> {
+        let theme = self.cx.look.theme;
+        let changed = catalog::keys(card)
+            .any(|key| !catalog::restore(key, self.cx.layout, self.cx.state).is_empty());
+        let reset = changed.then(|| {
+            Element::from(
+                crate::controls::action(
+                    theme,
+                    "Reset",
+                    crate::controls::Kind::Ghost,
+                    Some(crate::app::settings(Event::Reset(card))),
+                )
+                .small(),
+            )
+        });
+        let actions =
+            (own.is_some() || reset.is_some()).then(|| form::buttons(own.into_iter().chain(reset)));
+        let section = form::section(card.title()).action(actions);
+        if card.folds() {
+            section.fold(
+                self.unfolded(card),
+                crate::app::settings(Event::Fold(card)),
+                changed,
+            )
+        } else {
+            section
+        }
+    }
+
+    /// Whether a folded card is open.
+    fn unfolded(self, card: Card) -> bool {
+        self.s.folds.contains(&card)
+    }
+
+    /// The tag on a row that only Discord's calls and servers use, in a
+    /// build that has Matrix beside them.
+    fn discord_only(self) -> Option<&'static str> {
+        cfg!(feature = "matrix").then_some("Discord")
+    }
+
+    /// Whether the list of sections has `section`: Discord's own only
+    /// outside the preview, and Profiles only with Discord linked.
+    fn lists(self, section: Section) -> bool {
+        match section {
+            Section::Discord | Section::Games | Section::ConnectedApps => !self.cx.state.preview,
+            Section::Profiles => !self.cx.state.preview && self.linked(),
+            _ => true,
+        }
+    }
+
+    /// Whether `key` has a row on this build, desktop and account, which
+    /// a search may then lead to.
+    fn offers(self, key: Key) -> bool {
+        let linked = self.linked();
+        let platform = self.s.platform;
+        // What the applied theme has for the person to set.
+        let themes = self.cx.themes;
+        let sounds = themes.has_sounds(themes.chosen_id()).unwrap_or_default();
+        let has = match key {
+            Key::ThemeContent => themes.content_phrase(themes.chosen_id()).is_some(),
+            Key::ThemeNotificationSounds => sounds.0,
+            Key::ThemeInterfaceSounds | Key::ThemeInterfaceVolume => sounds.1,
+            Key::InputSensitivity
+            | Key::NoiseSuppression
+            | Key::NoiseStrength
+            | Key::RoomEcho
+            | Key::RawMicrophone
+            | Key::StereoMicrophone
+            | Key::Bitrate
+            | Key::ConstantBitrate
+            | Key::MicrophoneBoost
+            | Key::SoundboardVolume
+            | Key::EntranceSound
+            | Key::HiddenChannels
+            | Key::SyncReads
+            | Key::ShowIdle
+            | Key::HideBlocked => linked,
+            Key::PacketPriority => linked && cfg!(any(windows, target_os = "linux")),
+            Key::WindowsEffects => linked && cfg!(windows),
+            Key::MicTest => yapfast_core::discord_audio::AVAILABLE,
+            Key::FlashTaskbar => cfg!(windows),
+            Key::OpenOnStartup | Key::StartMinimized => platform.autostart.is_some(),
+            Key::DiscordLinks => platform.discord_links.is_some(),
+            Key::SystemTitleBar | Key::DiscordBar => crate::window_bar::offered(),
+            Key::SubmenusSlide => crate::menus::folds(self.cx.layout),
+            _ => true,
+        };
+        has && self.lists(key.section())
+    }
+
+    /// Whether a [`catalog::Place`] is there for this account.
+    fn has_place(self, place: &catalog::Place) -> bool {
+        self.lists(place.section) && (!place.linked || (self.linked() && !self.cx.state.preview))
+    }
+
+    /// Whether a search for `query` finds something on `section`: a
+    /// setting it offers, a place, or one of Keybinds' shortcuts.
+    fn finds(self, section: Section, query: &str) -> bool {
+        catalog::found(query).any(|entry| entry.card.section() == section && self.offers(entry.key))
+            || catalog::places(query)
+                .any(|(_, place)| place.section == section && self.has_place(place))
+            || (section == Section::Keybinds && !keybinds::shortcuts_found(query).is_empty())
+    }
+
+    /// What a search found, in place of a page, under the pages it's on:
+    /// the settings that match, each a row that opens its page at it, the
+    /// places, which open their page, and Keybinds' shortcuts with their
+    /// keys.
+    fn search_page(self) -> Element<'a, Message> {
+        let look = self.cx.look;
+        let theme = look.theme;
+        let query = self.s.query.as_str();
+        let chevron = || look.glyph(Icon::ChevronRight, 16, theme.muted);
+        let mut parts: Vec<Element<'a, Message>> = Vec::new();
+        for section in GROUPS.iter().flat_map(|(_, sections)| sections.iter()) {
+            let mut card = form::section(section.title());
+            for (index, place) in catalog::places(query) {
+                if place.section != *section || !self.has_place(place) {
+                    continue;
+                }
+                card = card.push(
+                    form::setting(place.label)
+                        .hint(place.hint)
+                        .end(chevron())
+                        .press(crate::app::settings(Event::Place(index)))
+                        .view(look),
+                );
+            }
+            for entry in catalog::found(query) {
+                if entry.card.section() != *section || !self.offers(entry.key) {
+                    continue;
+                }
+                card = card.push(
+                    form::setting(entry.label)
+                        .hint(entry.hint)
+                        .badge(Some(entry.card.title()))
+                        .end(chevron())
+                        .press(crate::app::settings(Event::Jump(Found::Setting(entry.key))))
+                        .view(look),
+                );
+            }
+            if *section == Section::Keybinds {
+                for shortcut in keybinds::shortcuts_found(query) {
+                    card = card.push(
+                        form::setting(shortcut.label)
+                            .badge(shortcut.group)
+                            .end(
+                                row![keybinds::chords(theme, shortcut.keys), chevron()]
+                                    .spacing(12)
+                                    .align_y(Alignment::Center),
+                            )
+                            .press(crate::app::settings(Event::Jump(shortcut.found)))
+                            .view(look),
+                    );
+                }
+            }
+            parts.extend(card.view(look));
+        }
+        if parts.is_empty() {
+            parts.push(form::note(
+                theme,
+                format!("No settings match \"{}\".", self.s.query.trim()),
+            ));
+        }
+        form::sections(parts)
+    }
+
     fn view(self) -> Element<'a, Message> {
         let settings = self.s;
         let theme = self.cx.look.theme;
         let section = settings.section();
+        let searching = !settings.query.trim().is_empty();
         let page = match section {
+            _ if searching => self.search_page(),
             Section::Account => self.account_page(),
+            Section::Profiles => self.profiles_page(),
             Section::Voice => self.voice_page(),
             Section::Messages => self.messages_page(),
+            Section::LanguageTime => self.language_time_page(),
+            Section::Accessibility => self.accessibility_page(),
             Section::Notifications => self.notifications_page(),
             Section::Discord => self.discord_page(),
             Section::Sounds => self.sounds_page(),
             Section::Advanced => self.advanced_page(),
             Section::Appearance => self.appearance_page(),
+            Section::Themes => self.themes_page(),
+            Section::Window => self.window_page(),
             Section::Games => self.games_page(),
+            Section::ConnectedApps => self.connected_apps_page(),
             Section::Keybinds => self.keybinds_page(),
             Section::About => self.about_page(),
         };
         let line = bar(theme.line, Length::Fill, 1);
+        let bar_over = (section == Section::Profiles && !searching)
+            .then(|| self.profiles_bar())
+            .flatten();
         let header = column![
             row![
-                text(section.title())
-                    .size(15)
-                    .font(BOLD)
-                    .color(theme.text)
-                    .width(Length::Fill),
+                text(if searching {
+                    "Search results"
+                } else {
+                    section.title()
+                })
+                .size(15)
+                .font(BOLD)
+                .color(theme.text)
+                .width(Length::Fill),
                 self.cx
                     .look
-                    .icon_button(Icon::X, "Close Settings", Message::Settings(Event::Close))
+                    .icon_button(
+                        Icon::X,
+                        "Close Settings",
+                        crate::app::settings(Event::Close)
+                    )
                     .size(32.0, 18)
                     .below()
             ]
@@ -464,38 +1181,153 @@ impl<'a> Page<'a> {
             .align_y(Alignment::Center),
             line
         ];
-        let body = scroll_view(
-            container(container(page).max_width(form::COLUMN))
+        // The theme editor fills the frame, wider and higher up, so its
+        // preview stays in sight beside the controls, which scroll alone.
+        let editing = !searching
+            && section == Section::Themes
+            && (settings.creator.is_some() || settings.editor.is_some());
+        let body: Element<'a, Message> = if editing {
+            container(
+                container(page)
+                    .max_width(EDITOR_COLUMN)
+                    .height(Length::Fill),
+            )
+            .padding(iced::Padding {
+                top: 22.0,
+                right: form::PAGE_SIDE,
+                bottom: 0.0,
+                left: form::PAGE_SIDE,
+            })
+            .center_x(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
+            let profiles = section == Section::Profiles && !searching;
+            scroll_view(
+                container(container(page).max_width(if profiles {
+                    EDITOR_COLUMN
+                } else {
+                    form::COLUMN
+                }))
                 .padding(iced::Padding {
-                    top: form::PAGE_TOP,
+                    top: PAGE_TOP,
                     right: form::PAGE_SIDE,
-                    bottom: form::PAGE_BOTTOM,
+                    // The bar over the page's foot, once there is one.
+                    bottom: if bar_over.is_some() {
+                        crate::sheet::BOTTOM_BAR
+                    } else {
+                        form::PAGE_BOTTOM
+                    },
                     left: form::PAGE_SIDE,
                 })
                 .center_x(Length::Fill),
-        )
-        .id(iced::widget::Id::new(PAGE))
-        .style(scrollbar(theme))
-        .height(Length::Fill);
-        let panel = theme.panel;
-        let radius = crate::sheet::RADIUS;
+            )
+            .id(iced::widget::Id::new(PAGE))
+            .style(scrollbar(theme))
+            .height(Length::Fill)
+            .into()
+        };
+        // The bar's layer is always there on Profiles, empty without the
+        // bar, so a field being written keeps the keys as the bar comes.
+        let body: Element<'a, Message> = if section == Section::Profiles && !searching {
+            let layer: Element<'a, Message> = match bar_over {
+                Some(bar_over) => container(iced::widget::opaque(
+                    container(bar_over)
+                        .max_width(crate::sheet::BAR)
+                        .width(Length::Fill)
+                        .style(|_| container::Style {
+                            border: iced::Border::default().rounded(crate::sheet::BAR_RADIUS),
+                            shadow: crate::style::card_shadow(),
+                            ..Default::default()
+                        }),
+                ))
+                .padding(iced::Padding {
+                    left: crate::sheet::BAR_INSET,
+                    right: crate::sheet::BAR_INSET,
+                    bottom: crate::sheet::BAR_INSET,
+                    ..iced::Padding::ZERO
+                })
+                .height(Length::Fill)
+                .align_bottom(Length::Fill)
+                .into(),
+                None => iced::widget::Space::new().into(),
+            };
+            iced::widget::stack![body, layer].into()
+        } else {
+            body
+        };
+        let surface = yapfast_core::themes::package::art::ArtSurface::Settings;
+        let decorated =
+            self.cx.themes.decorates(&theme.id, surface) || theme.package_paint("panel").is_some();
+        // Settings rise over the window: solid while it's see-through.
+        let panel = if decorated {
+            iced::Color::TRANSPARENT
+        } else {
+            theme.risen(theme.panel)
+        };
+        // Inside the card's 1 px edge, as the sheet's parts (see
+        // `sheet::backdrop`).
+        let radius = crate::sheet::inner_radius(theme);
         let content = container(column![header, body])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| {
                 crate::style::rounded(panel, crate::style::corners([0.0, radius, radius, 0.0]))
             });
-        let chat = theme.chat;
+        // As Slint: the sections lie on the sidebar's paint unless the
+        // settings are glass.
+        let glass = self.cx.themes.glass(&theme.id, surface).is_some();
+        let chat: iced::Background = if !decorated {
+            theme.risen(theme.chat).into()
+        } else if glass {
+            iced::Color::TRANSPARENT.into()
+        } else if theme.clear > 0.0 {
+            theme.risen(theme.sidebar).into()
+        } else {
+            theme.surface_paint("sidebar")
+        };
         let card = row![
             container(self.nav())
                 .width(NAV)
                 .height(Length::Fill)
-                .style(move |_| {
-                    crate::style::rounded(chat, crate::style::corners([radius, 0.0, 0.0, radius]))
+                .style(move |_| container::Style {
+                    background: Some(chat),
+                    border: iced::Border {
+                        radius: crate::style::corners([radius, 0.0, 0.0, radius]),
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 }),
             content
         ];
-        crate::sheet::backdrop(theme, card, MARGIN, Message::Settings(Event::Close))
+        let card = crate::theme_art::surface(card, self.cx, surface);
+        // As Slint's settings card: its art and glass clipped to its
+        // rounded corners.
+        let card = if decorated {
+            crate::widgets::Wrap::new(card, crate::widgets::Pane { radius }).into()
+        } else {
+            card
+        };
+        let shown = crate::sheet::backdrop(theme, card, MARGIN, crate::app::settings(Event::Close));
+        let mut layers = vec![shown];
+        if let Some(review) = settings.marketplace.review_dialog(self.cx.look) {
+            let review = review.map(|event| crate::app::settings(Event::Marketplace(event)));
+            let stock = settings.marketplace.protected_theme().unwrap_or(theme);
+            let width = (self.cx.look.window.width - 32.0).min(560.0);
+            layers.push(crate::dialog::dialog(
+                stock,
+                review,
+                width,
+                crate::app::settings(Event::Marketplace(theme_marketplace::Event::CancelReview)),
+            ));
+        }
+        if let Some(username) = self.username_dialog() {
+            layers.push(username);
+        }
+        if layers.len() == 1 {
+            return layers.pop().expect("one layer");
+        }
+        iced::widget::Stack::with_children(layers).into()
     }
 
     /// The sections' column: the account with Edit Profile, the search,
@@ -518,16 +1350,20 @@ impl<'a> Page<'a> {
             let (muted, ink) = (theme.muted, theme.text);
             names = names.push(
                 button(
-                    row![
-                        text("Edit Profile").size(13),
-                        self.cx.look.glyph(Icon::Pencil, 12, theme.muted)
-                    ]
-                    .spacing(4)
+                    container(
+                        row![
+                            text("Edit Profile").size(13),
+                            self.cx.look.glyph(Icon::Pencil, 12, theme.muted)
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .height(Length::Fill)
                     .align_y(Alignment::Center),
                 )
                 .padding(0)
                 .height(20)
-                .on_press(Message::Settings(Event::EditProfile))
+                .on_press(crate::app::settings(Event::EditProfile))
                 .style(controls::ink_style(muted, ink)),
             );
         }
@@ -555,10 +1391,10 @@ impl<'a> Page<'a> {
             )
             .size(14)
             .padding([11, 12])
-            .on_input(|query| Message::Settings(Event::Search(query))),
+            .on_input(|query| crate::app::settings(Event::Search(query))),
         )
         .padding([0, 16]);
-        let query = settings.query.to_lowercase();
+        let query = settings.query.trim().to_lowercase();
         let mut entries = column![];
         for (index, (group, sections)) in GROUPS.iter().enumerate() {
             if query.is_empty() {
@@ -574,15 +1410,17 @@ impl<'a> Page<'a> {
                 );
             }
             for &section in *sections {
-                // Discord's own sections, outside the preview.
-                let discord_only = matches!(section, Section::Discord | Section::Games);
-                if discord_only && self.cx.state.preview {
+                if !self.lists(section) {
                     continue;
                 }
-                if !query.is_empty() && !section.title().to_lowercase().contains(&query) {
+                // A search keeps the sections it names and those with
+                // something it found.
+                let named = section.title().to_lowercase().contains(&query);
+                if !query.is_empty() && !named && !self.finds(section, &query) {
                     continue;
                 }
-                entries = entries.push(self.nav_row(section, settings.section() == section));
+                let selected = query.is_empty() && settings.section() == section;
+                entries = entries.push(self.nav_row(section, selected));
             }
         }
         let list = scroll_view(container(entries).padding(iced::Padding {
@@ -606,8 +1444,140 @@ impl<'a> Page<'a> {
             .into()
     }
 
+    /// A section's row as a theme's channel list draws its rows: Slint's
+    /// settings sections are its `ChannelRow`s, each with seed 0 (the
+    /// list's first frame), the selected frame or underline, the list's
+    /// case, face, weight, inks and the selected words' shadow. `None`
+    /// without a theme's channel list.
+    fn themed_nav_row(self, section: Section, selected: bool) -> Option<Element<'a, Message>> {
+        let theme = self.cx.look.theme;
+        // A theme's sections are Slint's `ChannelRow`s with or without a
+        // channel list of its own (Phosphor's plain rows); stock keeps
+        // Wired's.
+        if !theme.packaged() {
+            return None;
+        }
+        let listed = self.cx.themes.channel_rows(&theme.id);
+        let fallback = yapfast_core::themes::lists::ChannelRows::default();
+        let rows = listed.unwrap_or(&fallback);
+        let id = format!("settings:{}", section.title());
+        let pointed = self.cx.pointed.side.as_deref() == Some(id.as_str());
+        let stock = if selected {
+            theme.token_colour("row-selected-text", theme.text)
+        } else if pointed {
+            theme.secondary
+        } else {
+            theme.muted
+        };
+        let ink = if selected {
+            rows.ink.selected
+        } else if pointed && rows.ink.hover.is_some() {
+            rows.ink.hover
+        } else {
+            rows.ink.read
+        }
+        .map(crate::themes::argb)
+        .unwrap_or(stock);
+        let stock_icon = if selected { theme.text } else { theme.faint };
+        let icon_ink = if rows.icon.follow_ink {
+            ink
+        } else if selected {
+            rows.icon
+                .selected
+                .map(crate::themes::argb)
+                .unwrap_or(stock_icon)
+        } else if pointed && rows.icon.hover.is_some() {
+            rows.icon
+                .hover
+                .map(crate::themes::argb)
+                .unwrap_or(stock_icon)
+        } else {
+            rows.icon
+                .colour
+                .map(crate::themes::argb)
+                .unwrap_or(stock_icon)
+        };
+        let themed_ink = rows.icon.follow_ink
+            || if selected {
+                rows.icon.selected.is_some()
+            } else {
+                rows.icon.colour.is_some()
+            };
+        let icon_size = rows.icon.size.unwrap_or(20.0);
+        let glyph = if themed_ink {
+            crate::look::Look::tinted_glyph
+        } else {
+            crate::look::Look::glyph
+        };
+        let role = rows
+            .font
+            .map_or("body", yapfast_core::themes::lists::FontRole::name);
+        let font =
+            crate::themes::list_font(theme, rows.font, "body", rows.weight, crate::fonts::MEDIUM);
+        let shadow = if selected {
+            crate::themes::offset_shadow(rows.ink.selected_shadow.map(|c| (c, 0.0, 1.0)))
+        } else {
+            crate::piece::TextLight::default()
+        };
+        let words = crate::themes::list_case(rows.case, section.title()).into_owned();
+        let underlined = selected && rows.selected.underline.is_some();
+        let hug = rows.fit_text || underlined;
+        let name = crate::elide::elide(words)
+            .size(rows.size.unwrap_or_else(|| theme.type_size(role, 15.0)))
+            .font(font)
+            .color(ink)
+            .light(shadow);
+        let name = if hug { name.shrink() } else { name };
+        let mut name = column![name];
+        if selected && let Some(underline) = rows.selected.underline {
+            name = name.spacing(underline.offset).push(crate::controls::bar(
+                crate::themes::argb(underline.colour),
+                Length::Fill,
+                underline.width,
+            ));
+        }
+        let name = name.width(if hug { Length::Shrink } else { Length::Fill });
+        let face = row![
+            glyph(
+                self.cx.look,
+                section.icon(),
+                icon_size.round() as u32,
+                icon_ink
+            ),
+            name
+        ]
+        .spacing(rows.icon.gap.unwrap_or(8.0))
+        .align_y(Alignment::Center);
+        // Slint's settings sections are 40 px rows with no gap between
+        // them (`settings-nav.slint`), whatever the channel list's own.
+        let gap = 0.0;
+        let height = 40.0;
+        let row = crate::sidebar::listed_row_face(
+            self.cx,
+            id,
+            face.into(),
+            height,
+            selected,
+            Some(crate::app::settings(Event::Open(section))),
+            None,
+            listed.is_some(),
+            Some(0),
+        );
+        Some(
+            container(row)
+                .padding(iced::Padding {
+                    bottom: gap,
+                    ..iced::Padding::ZERO
+                })
+                .into(),
+        )
+    }
+
     /// A section's row.
     fn nav_row(self, section: Section, selected: bool) -> Element<'a, Message> {
+        if let Some(row) = self.themed_nav_row(section, selected) {
+            return row;
+        }
         let fresh = section.page().is_some_and(|page| {
             new_tags::page_new(
                 self.cx.layout.first_version.as_deref(),
@@ -625,7 +1595,7 @@ impl<'a> Page<'a> {
                 fresh,
             },
             NAV_ROW,
-            Message::Settings(Event::Open(section)),
+            crate::app::settings(Event::Open(section)),
         )
     }
 
@@ -668,7 +1638,7 @@ impl<'a> Page<'a> {
         )
         .padding([4, 8])
         .width(Length::Fill)
-        .on_press(Message::Settings(Event::CopyVersion))
+        .on_press(crate::app::settings(Event::CopyVersion))
         .style(|_, _| button::Style::default());
         let face = iced::widget::tooltip(
             face,

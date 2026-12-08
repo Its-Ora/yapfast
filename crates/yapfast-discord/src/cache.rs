@@ -39,7 +39,8 @@
 //!   ones — so it is not sealed.
 //!
 //! The files name the login they belong to by a hash of the token, so another
-//! account linked meanwhile starts empty, and unlinking deletes them all.
+//! account linked meanwhile starts empty and deletes the files it finds of
+//! another's, and unlinking deletes them all.
 //! They're readable only by the user. The account, messages, profiles,
 //! favourite GIFs and previews are encrypted, with a key kept beside the
 //! token in the OS credential store (see [`sealed`]), so a backup or a disk
@@ -64,7 +65,9 @@ use crate::{
     member_list::MemberList,
     message::{Message, Names, SavedNames},
     profile::Profile,
+    ready::ClientState,
     service::{Snapshot, Status},
+    unread::SavedUnreads,
 };
 
 /// Changes within this long go to disk together.
@@ -110,6 +113,9 @@ static LOGIN: Mutex<Option<String>> = Mutex::new(None);
 static KEY: Mutex<Option<Key>> = Mutex::new(None);
 /// The member lists to save with the account, as the service last kept them.
 static LISTS: Mutex<Vec<MemberList>> = Mutex::new(Vec::new());
+/// The READY `client_state` versions and unread state to save with the account.
+/// Shared, so a save doesn't copy the unread maps.
+static READY_STATE: Mutex<Option<Arc<(ClientState, SavedUnreads)>>> = Mutex::new(None);
 
 #[derive(Deserialize)]
 struct Saved {
@@ -118,6 +124,10 @@ struct Saved {
     names: SavedNames,
     #[serde(default)]
     lists: Vec<MemberList>,
+    #[serde(default)]
+    client_state: ClientState,
+    #[serde(default)]
+    unreads: SavedUnreads,
 }
 
 /// [`Saved`] as it's written, from what the service holds rather than
@@ -127,6 +137,8 @@ struct Saving<'a> {
     snapshot: &'a Snapshot,
     names: LockedNames<'a>,
     lists: &'a [MemberList],
+    client_state: &'a ClientState,
+    unreads: &'a SavedUnreads,
 }
 
 /// The names, read only while they're written, so learning names waits
@@ -149,6 +161,8 @@ pub(crate) struct Loaded {
     pub snapshot: Snapshot,
     pub names: Names,
     pub lists: Vec<MemberList>,
+    pub client_state: ClientState,
+    pub unreads: SavedUnreads,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -627,7 +641,15 @@ fn current_key() -> Option<Key> {
 /// the files are this login's, encrypted with `key`; without one, nothing is
 /// read or kept.
 pub(crate) fn load(token: &str, key: Option<Key>) -> Loaded {
-    *lock(&LOGIN) = Some(hash(token));
+    let login = hash(token);
+    // The files hold one login at a time. Another account's, left by a switch
+    // or by logging it out, are deleted rather than kept unreadable.
+    if let (Some(key), Some(file)) = (key.as_ref(), file())
+        && matches!(sealed::open(&file, key), Ok((owner, _)) if owner != login)
+    {
+        forget();
+    }
+    *lock(&LOGIN) = Some(login);
     *lock(&KEY) = key;
     let Some(saved) =
         file().and_then(|file| read_sealed::<Saved>(&file, "the saved Discord account"))
@@ -639,22 +661,34 @@ pub(crate) fn load(token: &str, key: Option<Key>) -> Loaded {
     for conversation in &mut snapshot.conversations {
         Arc::make_mut(conversation).call = false;
     }
+    *lock(&READY_STATE) = Some(Arc::new((
+        saved.client_state.clone(),
+        saved.unreads.clone(),
+    )));
     Loaded {
         snapshot,
         names: Names::restore(saved.names),
         lists: saved.lists,
+        client_state: saved.client_state,
+        unreads: saved.unreads,
     }
 }
 
-/// Discord refreshed the login to `token`: the files the one before kept
-/// are this one's from now on. Only the login's hash at the start of each
+/// Discord refreshed the login `earlier_token` to `token`: the files the one
+/// before kept are this one's from now on, if they still are its files. Only the login's hash at the start of each
 /// is written, in place, since the new one is as long. It writes to disk,
 /// so the async side calls it off its threads.
-pub(crate) fn relogin(token: &str) {
-    let login = hash(token);
-    let Some(earlier) = lock(&LOGIN).replace(login.clone()) else {
-        return;
-    };
+pub(crate) fn relogin(earlier_token: &str, token: &str) {
+    let (earlier, login) = (hash(earlier_token), hash(token));
+    // After a switch, the files are another account's, whose service this
+    // one's refresh must not relabel.
+    {
+        let mut current = lock(&LOGIN);
+        if current.as_deref() != Some(earlier.as_str()) {
+            return;
+        }
+        *current = Some(login.clone());
+    }
     let kept = [messages_directory(), profiles_directory(), previews()]
         .into_iter()
         .flatten()
@@ -740,9 +774,28 @@ pub(crate) fn keep_lists(lists: Vec<MemberList>) {
     *lock(&LISTS) = lists;
 }
 
+/// The READY `client_state` versions and unread state to save with the account.
+pub(crate) fn keep_ready_state(client_state: ClientState, unreads: SavedUnreads) {
+    *lock(&READY_STATE) = Some(Arc::new((client_state, unreads)));
+}
+
 /// Saves the account while connected, a while after it changes, until the
 /// service ends.
-pub(crate) async fn keep(mut snapshots: watch::Receiver<Arc<Snapshot>>, names: Arc<RwLock<Names>>) {
+pub(crate) fn keep(
+    snapshots: watch::Receiver<Arc<Snapshot>>,
+    names: Arc<RwLock<Names>>,
+) -> impl std::future::Future<Output = ()> {
+    keep_for(current_login(), snapshots, names)
+}
+
+/// [`keep`] for `login`, which stops once another account's files are the
+/// ones kept: switching accounts starts another service while this one winds
+/// down, and what it saves must not carry the new account's name.
+async fn keep_for(
+    login: Option<String>,
+    mut snapshots: watch::Receiver<Arc<Snapshot>>,
+    names: Arc<RwLock<Names>>,
+) {
     let mut ended = false;
     while !ended {
         ended = snapshots.changed().await.is_err();
@@ -753,12 +806,19 @@ pub(crate) async fn keep(mut snapshots: watch::Receiver<Arc<Snapshot>>, names: A
         if snapshot.status != Status::Online {
             continue;
         }
+        if current_login() != login {
+            return;
+        }
         let Some(file) = file() else {
             continue;
         };
         let (names, lists) = (names.clone(), lock(&LISTS).clone());
-        let written =
-            tokio::task::spawn_blocking(move || save(&file, &snapshot, &names, &lists)).await;
+        let ready_state = lock(&READY_STATE).clone().unwrap_or_default();
+        let written = tokio::task::spawn_blocking(move || {
+            let (client_state, unreads) = &*ready_state;
+            save(&file, &snapshot, &names, &lists, client_state, unreads)
+        })
+        .await;
         if let Ok(Err(error)) = written {
             tracing::warn!(%error, "could not save the Discord account");
         }
@@ -1081,6 +1141,7 @@ pub fn forget() {
         }
     }
     lock(&LISTS).clear();
+    *lock(&READY_STATE) = None;
     *lock(&KEY) = None;
 }
 
@@ -1092,11 +1153,15 @@ fn save(
     snapshot: &Snapshot,
     names: &RwLock<Names>,
     lists: &[MemberList],
+    client_state: &ClientState,
+    unreads: &SavedUnreads,
 ) -> anyhow::Result<()> {
     let saving = Saving {
         snapshot,
         names: LockedNames(names),
         lists,
+        client_state,
+        unreads,
     };
     write_sealed(file, &saving)
 }
@@ -1214,7 +1279,15 @@ mod tests {
             "10",
             &json!({"user": {"id": "2", "global_name": "Bob"}, "nick": "Bobby", "roles": ["30"]}),
         );
-        save(&file().unwrap(), &snapshot, &RwLock::new(names), &[]).unwrap();
+        save(
+            &file().unwrap(),
+            &snapshot,
+            &RwLock::new(names),
+            &[],
+            &ClientState::default(),
+            &SavedUnreads::default(),
+        )
+        .unwrap();
         let shown = load("token", Some(KEY));
         assert_eq!(shown.snapshot.status, Status::Connecting);
         assert_eq!(shown.snapshot.account.unwrap().name, "Alice");
@@ -1288,9 +1361,9 @@ mod tests {
             "https://media.tenor.com/b.mp4",
         );
         assert_eq!(kept_gif(gif), None);
-        let (downloaded, mut file) = gif_download(gif).unwrap();
-        std::io::Write::write_all(&mut file, b"gif").unwrap();
-        drop(file);
+        let (downloaded, mut output) = gif_download(gif).unwrap();
+        std::io::Write::write_all(&mut output, b"gif").unwrap();
+        drop(output);
         let kept = keep_gif(gif, KeptGif::File(&downloaded)).unwrap();
         assert!(!downloaded.exists());
         assert_eq!(kept_gif(gif), Some(kept.clone()));
@@ -1339,7 +1412,7 @@ mod tests {
         });
 
         // Discord refreshed the login: what's kept is the new one's.
-        relogin("refreshed");
+        relogin("token", "refreshed");
         assert_eq!(
             load("refreshed", Some(KEY)).snapshot.servers[0].name,
             "Server"
@@ -1347,9 +1420,11 @@ mod tests {
         assert_eq!(messages("40").len(), CHANNEL_MESSAGES);
         assert_eq!(profile("10", "2"), Some(bob("Bobby")));
         assert!(favorite_gifs().is_some());
+        // Another login sees none of it, and its files are deleted, not kept
+        // unread: a logged out account leaves nothing behind.
         assert!(load("token", Some(KEY)).snapshot.servers.is_empty());
-
-        // Another login sees none of it.
+        assert!(!file().unwrap().exists());
+        assert!(!messages_directory().unwrap().exists());
         assert!(load("another", Some(KEY)).snapshot.servers.is_empty());
         assert!(messages("40").is_empty());
         assert_eq!(profile("10", "2"), None);
@@ -1492,11 +1567,13 @@ mod tests {
         let packs = vec![crate::stickers::Collection {
             id: "1".into(),
             name: "Wumpus".into(),
+            cover: String::new(),
             stickers: vec![crate::stickers::Sticker {
                 id: "10".into(),
                 name: "Wave".into(),
                 format: 1,
                 unavailable: false,
+                tags: String::new(),
             }],
         }];
         write_packs(&file, packs.clone());

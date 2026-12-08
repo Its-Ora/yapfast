@@ -403,7 +403,7 @@ fn face<'a>(ctx: crate::ctx::Ctx<'a>, key: &str, size: u32, plays: bool) -> Elem
             }
             emoji.and_then(|emoji| ctx.picture(&emoji.picture, size, size, false))
         }
-        None => emojis::get(key).and_then(|emoji| ctx.emoji_picture(emoji.as_str(), size)),
+        None => emoji::unicode_glyph(key).and_then(|glyph| ctx.emoji_picture(glyph, size)),
     };
     match handle {
         Some(handle) => Pic::square(handle, side).into(),
@@ -501,13 +501,24 @@ pub fn suggestions_view<'a>(
             }
         }
     }
-    let (ground, edge) = (theme.raised, theme.edge);
-    Some(
+    let surface = yapfast_core::themes::package::art::ArtSurface::Popout;
+    let decorated =
+        ctx.themes.decorates(&theme.id, surface) || theme.package_paint(surface.ground()).is_some();
+    let (ground, edge) = (
+        if decorated {
+            iced::Color::TRANSPARENT
+        } else {
+            theme.raised
+        },
+        theme.edge,
+    );
+    Some(crate::theme_art::surface(
         container(list)
             .width(Length::Fill)
-            .style(move |_| crate::style::panel(ground, edge, 8.0))
-            .into(),
-    )
+            .style(move |_| crate::style::surface_panel(theme, "popout", ground, edge, 8.0)),
+        ctx,
+        surface,
+    ))
 }
 
 fn shown_suggestions<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Shown<'a>> {
@@ -593,18 +604,22 @@ fn suggestion_row<'a>(
     lit: bool,
 ) -> Element<'a, Message> {
     let (active, hover) = (ctx.look.theme.active, ctx.look.theme.hover);
-    button(face.spacing(10).align_y(Alignment::Center))
-        .padding(Padding::ZERO.left(8).right(10))
-        .width(Length::Fill)
-        .height(ROW)
-        .clip(true)
-        .on_press(Message::Write(Event::Suggestion(index)))
-        .style(lit_style(
-            lit.then_some(active),
-            if lit { active } else { hover },
-            6.0,
-        ))
-        .into()
+    button(
+        container(face.spacing(10).align_y(Alignment::Center))
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding::ZERO.left(8).right(10))
+    .width(Length::Fill)
+    .height(ROW)
+    .clip(true)
+    .on_press(Message::Write(Event::Suggestion(index)))
+    .style(lit_style(
+        lit.then_some(active),
+        if lit { active } else { hover },
+        6.0,
+    ))
+    .into()
 }
 
 /// A picture by its address, `size` square once it has come (a quiet

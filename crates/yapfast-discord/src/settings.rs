@@ -2,7 +2,7 @@
 //! disturb or invisible, and a custom status; and its server list's order and
 //! folders.
 //! The settings are a protobuf message, `PreloadedUserSettings`, in base64;
-//! Yapfast reads its `status` and `guild_folders` fields and writes only `status`,
+//! Yapfast reads its `status` and `guild_folders` fields and writes each independently,
 //! by hand, always whole: Discord resets what a write of it leaves out. `status`
 //! also says whether the account shares the game it plays.
 //!
@@ -14,6 +14,14 @@ use serde_json::{Value, json};
 
 /// `PreloadedUserSettings.status`.
 const STATUS: u64 = 11;
+/// `PreloadedUserSettings.privacy`, a `PrivacySettings`.
+const PRIVACY: u64 = 8;
+/// `PrivacySettings`'s per-guild restriction lists (`repeated fixed64`):
+/// a server listed in one has that feature turned off.
+const PRIVACY_RESTRICTED_GUILDS: u64 = 3;
+const PRIVACY_ACTIVITY_RESTRICTED_GUILDS: u64 = 13;
+const PRIVACY_ACTIVITY_JOINING_RESTRICTED_GUILDS: u64 = 15;
+const PRIVACY_MESSAGE_REQUEST_RESTRICTED_GUILDS: u64 = 16;
 /// Voice and video settings, and in them the AFK timeout.
 const VOICE_AND_VIDEO: u64 = 5;
 const VOICE_AFK_TIMEOUT: u64 = 6;
@@ -286,20 +294,18 @@ pub(crate) fn write_server_order(folders: &[&[u64]]) -> String {
             ..Folder::default()
         })
         .collect();
-    write_server_list(&entries)
+    write_server_list(&entries).unwrap()
 }
 
 /// Base64 settings holding only a server list. An entry with an empty `id`
 /// is a server outside any folder.
-#[cfg(test)]
-pub(crate) fn write_server_list(entries: &[Folder]) -> String {
+pub(crate) fn write_server_list(entries: &[Folder]) -> Result<String, std::num::ParseIntError> {
     let mut message = Vec::new();
     for entry in entries {
-        let packed: Vec<u8> = entry
-            .servers
-            .iter()
-            .flat_map(|id| id.parse::<u64>().unwrap().to_le_bytes())
-            .collect();
+        let mut packed = Vec::with_capacity(entry.servers.len() * size_of::<u64>());
+        for id in &entry.servers {
+            packed.extend_from_slice(&id.parse::<u64>()?.to_le_bytes());
+        }
         let mut folder = Vec::new();
         put_bytes(&mut folder, FOLDER_GUILDS, &packed);
         if let Ok(id) = entry.id.parse::<u64>() {
@@ -323,7 +329,114 @@ pub(crate) fn write_server_list(entries: &[Folder]) -> String {
     }
     let mut settings = Vec::new();
     put_bytes(&mut settings, GUILD_FOLDERS, &message);
-    base64::engine::general_purpose::STANDARD.encode(settings)
+    Ok(base64::engine::general_purpose::STANDARD.encode(settings))
+}
+
+/// Builds a patch that moves a server. With `before` set, insert beside the
+/// target. Otherwise, put the server into the target's folder.
+pub(crate) fn file_server<'a>(
+    list: &ServerList,
+    joined: impl Iterator<Item = &'a str>,
+    server: &str,
+    source_folder: bool,
+    target: &str,
+    folder: bool,
+    before: Option<bool>,
+) -> Option<String> {
+    let write = |entries: &[Folder]| {
+        write_server_list(entries)
+            .inspect_err(|error| tracing::warn!(%error, "could not encode the server list"))
+            .ok()
+    };
+    if source_folder == folder && server == target {
+        return None;
+    }
+    let placed: std::collections::HashSet<_> = list.order.iter().map(String::as_str).collect();
+    let mut membership = std::collections::HashMap::new();
+    for (index, folder) in list.folders.iter().enumerate() {
+        for id in &folder.servers {
+            membership.insert(id.as_str(), index);
+        }
+    }
+    let mut ordered: Vec<&str> = joined
+        .filter(|id| !placed.contains(id) && id.parse::<u64>().is_ok())
+        .collect();
+    ordered.extend(list.order.iter().map(String::as_str));
+    let mut entries = Vec::new();
+    let mut emitted = std::collections::HashSet::new();
+    for id in ordered {
+        if let Some(&index) = membership.get(id) {
+            if emitted.insert(index) {
+                entries.push(list.folders[index].clone());
+            }
+        } else {
+            entries.push(Folder {
+                servers: vec![id.to_owned()],
+                ..Folder::default()
+            });
+        }
+    }
+    let destination = entries.iter().position(|entry| {
+        if folder {
+            entry.id == target
+        } else {
+            entry.servers.iter().any(|id| id == target)
+        }
+    })?;
+    if source_folder {
+        let before = before?;
+        let source = entries.iter().position(|entry| entry.id == server)?;
+        if source == destination {
+            return None;
+        }
+        let index = destination + usize::from(!before) - usize::from(source < destination);
+        if index == source {
+            return None;
+        }
+        let entry = entries.remove(source);
+        entries.insert(index, entry);
+        return write(&entries);
+    }
+    let source = entries
+        .iter()
+        .position(|entry| entry.servers.iter().any(|id| id == server))?;
+    if let Some(before) = before {
+        let nested = !folder && !entries[destination].id.is_empty();
+        entries[source].servers.retain(|id| id != server);
+        if nested {
+            let servers = &mut entries[destination].servers;
+            let index = servers.iter().position(|id| id == target)?;
+            servers.insert(index + usize::from(!before), server.to_owned());
+        } else {
+            entries.insert(
+                destination + usize::from(!before),
+                Folder {
+                    servers: vec![server.to_owned()],
+                    ..Folder::default()
+                },
+            );
+        }
+        entries.retain(|entry| !entry.servers.is_empty());
+        return write(&entries);
+    }
+    if source == destination {
+        return None;
+    }
+    if entries[destination].id.is_empty() {
+        let id = loop {
+            let id = rand::random::<u32>().to_string();
+            if id != "0" && entries.iter().all(|entry| entry.id != id) {
+                break id;
+            }
+        };
+        entries[destination].id = id;
+    }
+    entries[source].servers.retain(|id| id != server);
+    entries[destination].servers.push(server.to_owned());
+    if entries[source].servers.is_empty() {
+        entries.remove(source);
+    }
+    write(&entries)
 }
 
 /// The values of a repeated `fixed64` field: packed, or one by one.
@@ -331,8 +444,11 @@ fn fixed64s(value: Field<'_>) -> Vec<u64> {
     match value {
         Field::Fixed64(value) => vec![value],
         Field::Bytes(packed) => packed
-            .chunks_exact(8)
-            .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes)
             .collect(),
         _ => Vec::new(),
     }
@@ -452,6 +568,146 @@ pub fn write_show_game(current: &[u8], shown: bool) -> Vec<u8> {
         put_varint(&mut wrapper, 1);
     }
     with_status_field(current, STATUS_SHOW_GAME, Some(&wrapper), &[])
+}
+
+/// Per-server privacy restriction lists from `PreloadedUserSettings.privacy`.
+/// A server listed in a set has that setting turned off.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrivacySettings {
+    /// Servers where direct messages from members are disabled.
+    #[serde(default)]
+    pub restricted_guilds: Vec<String>,
+    /// Servers where message requests from members are disabled.
+    #[serde(default)]
+    pub message_request_restricted_guilds: Vec<String>,
+    /// Servers where activity status is hidden.
+    #[serde(default)]
+    pub activity_restricted_guilds: Vec<String>,
+    /// Servers where members cannot join your activity without a request.
+    #[serde(default)]
+    pub activity_joining_restricted_guilds: Vec<String>,
+}
+
+/// Effective privacy settings for one server (true = allowed / enabled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerPrivacy {
+    pub direct_messages: bool,
+    pub message_requests: bool,
+    pub activity_status: bool,
+    pub activity_joining: bool,
+}
+
+impl Default for ServerPrivacy {
+    fn default() -> Self {
+        Self {
+            direct_messages: true,
+            message_requests: true,
+            activity_status: true,
+            activity_joining: true,
+        }
+    }
+}
+
+impl PrivacySettings {
+    /// The effective privacy switches for `guild`.
+    pub fn for_server(&self, guild: &str) -> ServerPrivacy {
+        let allowed = |restricted: &[String]| !restricted.iter().any(|id| id == guild);
+        ServerPrivacy {
+            direct_messages: allowed(&self.restricted_guilds),
+            message_requests: allowed(&self.message_request_restricted_guilds),
+            activity_status: allowed(&self.activity_restricted_guilds),
+            activity_joining: allowed(&self.activity_joining_restricted_guilds),
+        }
+    }
+}
+
+/// The settings' `privacy` field as raw protobuf bytes, when present.
+pub fn privacy_field(encoded: &str) -> Option<Vec<u8>> {
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    message(&data, PRIVACY).map(<[u8]>::to_vec)
+}
+
+/// Reads per-server privacy restrictions from base64 `PreloadedUserSettings`.
+/// `None` when the update does not carry `privacy`.
+pub fn read_privacy(encoded: &str) -> Option<PrivacySettings> {
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let privacy = message(&data, PRIVACY)?;
+    let mut parsed = PrivacySettings::default();
+    for (number, value) in fields(privacy) {
+        let target = match number {
+            PRIVACY_RESTRICTED_GUILDS => &mut parsed.restricted_guilds,
+            PRIVACY_ACTIVITY_RESTRICTED_GUILDS => &mut parsed.activity_restricted_guilds,
+            PRIVACY_ACTIVITY_JOINING_RESTRICTED_GUILDS => {
+                &mut parsed.activity_joining_restricted_guilds
+            }
+            PRIVACY_MESSAGE_REQUEST_RESTRICTED_GUILDS => {
+                &mut parsed.message_request_restricted_guilds
+            }
+            _ => continue,
+        };
+        for id in fixed64s(value) {
+            let id = id.to_string();
+            if !target.contains(&id) {
+                target.push(id);
+            }
+        }
+    }
+    Some(parsed)
+}
+
+/// Base64 `PreloadedUserSettings` carrying `privacy` alone, for PATCH.
+pub fn encode_privacy(privacy: &[u8]) -> String {
+    let mut settings = Vec::new();
+    put_bytes(&mut settings, PRIVACY, privacy);
+    base64::engine::general_purpose::STANDARD.encode(settings)
+}
+
+/// Updates `guild`'s entries across the four per-server restriction lists in
+/// `current` (`PrivacySettings` bytes), preserving every other field untouched.
+pub fn write_server_privacy(current: &[u8], guild: &str, privacy: ServerPrivacy) -> Vec<u8> {
+    let Ok(guild_id) = guild.parse::<u64>() else {
+        return current.to_vec();
+    };
+    let mut out = Vec::new();
+    let mut lists = [Vec::<u64>::new(), Vec::new(), Vec::new(), Vec::new()];
+    let field_nums = [
+        PRIVACY_RESTRICTED_GUILDS,
+        PRIVACY_MESSAGE_REQUEST_RESTRICTED_GUILDS,
+        PRIVACY_ACTIVITY_RESTRICTED_GUILDS,
+        PRIVACY_ACTIVITY_JOINING_RESTRICTED_GUILDS,
+    ];
+    for (field, value) in fields(current) {
+        if let Some(slot) = field_nums.iter().position(|&n| n == field) {
+            for id in fixed64s(value) {
+                if !lists[slot].contains(&id) {
+                    lists[slot].push(id);
+                }
+            }
+        } else {
+            put_field(&mut out, field, &value);
+        }
+    }
+    let allowed = [
+        privacy.direct_messages,
+        privacy.message_requests,
+        privacy.activity_status,
+        privacy.activity_joining,
+    ];
+    for ((&field, list), allow) in field_nums.iter().zip(&mut lists).zip(allowed) {
+        list.retain(|&id| id != guild_id);
+        if !allow {
+            list.push(guild_id);
+        }
+        if !list.is_empty() {
+            let packed: Vec<u8> = list.iter().flat_map(|id| id.to_le_bytes()).collect();
+            put_bytes(&mut out, field, &packed);
+        }
+    }
+    out
 }
 
 /// The presence a session sends the gateway, in IDENTIFY or opcode 3: the
@@ -626,6 +882,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_invalid_server_ids_when_writing_settings() {
+        let entry = Folder {
+            servers: vec!["42".into(), "not-a-server-id".into()],
+            ..Folder::default()
+        };
+        assert!(write_server_list(&[entry]).is_err());
+    }
+
+    #[test]
     fn reads_the_server_list_with_its_folders() {
         let folder = |id: &str, name: Option<&str>, color, servers: &[&str]| Folder {
             id: id.into(),
@@ -637,7 +902,8 @@ mod tests {
             folder("", None, None, &["30"]),
             folder("7", Some("Games"), Some(0x5865f2), &["10", "40"]),
             folder("8", Some(" "), None, &["20"]),
-        ]);
+        ])
+        .unwrap();
         let list = server_list(&written).unwrap();
         assert_eq!(list.order, ["30", "10", "40", "20"]);
         assert_eq!(
@@ -653,6 +919,77 @@ mod tests {
     }
 
     /// Settings holding a status written over none.
+    #[test]
+    fn dropping_servers_creates_and_updates_folders() {
+        let file = |current: &str, joined: [&str; 4], server, target, folder, before| {
+            file_server(
+                &server_list(current).unwrap(),
+                joined.into_iter(),
+                server,
+                false,
+                target,
+                folder,
+                before,
+            )
+        };
+        let named = Folder {
+            id: "42".into(),
+            name: Some("Friends".into()),
+            color: Some(0x112233),
+            servers: vec!["1".into()],
+        };
+        let current = write_server_list(std::slice::from_ref(&named)).unwrap();
+        let joined = ["2", "3", "4", "1"];
+        let created = file(&current, joined, "2", "3", false, None).unwrap();
+        let list = server_list(&created).unwrap();
+        assert_eq!(list.order, ["3", "2", "4", "1"]);
+        assert_eq!(list.folders[0].servers, ["3", "2"]);
+        assert_eq!(list.folders[1], named);
+
+        let changed = file(&created, joined, "1", &list.folders[0].id, true, None).unwrap();
+        let list = server_list(&changed).unwrap();
+        assert_eq!(list.order, ["3", "2", "1", "4"]);
+        assert_eq!(list.folders.len(), 1);
+        assert_eq!(list.folders[0].servers, ["3", "2", "1"]);
+        assert!(file(&changed, joined, "1", "2", false, None).is_none());
+
+        let folder_id = &list.folders[0].id;
+        let moved = file(&changed, joined, "2", folder_id, true, Some(true)).unwrap();
+        let list = server_list(&moved).unwrap();
+        assert_eq!(list.order, ["2", "3", "1", "4"]);
+        assert_eq!(list.folders[0].servers, ["3", "1"]);
+
+        let moved = file(&moved, joined, "1", "3", false, Some(true)).unwrap();
+        assert_eq!(server_list(&moved).unwrap().folders[0].servers, ["1", "3"]);
+    }
+
+    #[test]
+    fn moving_a_folder_keeps_its_id_metadata_and_servers() {
+        let folder = Folder {
+            id: "42".into(),
+            name: Some("Friends".into()),
+            color: Some(0x112233),
+            servers: vec!["1".into(), "2".into()],
+        };
+        let other = Folder {
+            id: "43".into(),
+            servers: vec!["4".into(), "5".into()],
+            ..Folder::default()
+        };
+        let list = ServerList {
+            order: ["1", "2", "3", "4", "5"].map(str::to_owned).into(),
+            folders: vec![folder.clone(), other.clone()],
+        };
+        let patch =
+            file_server(&list, [].into_iter(), "42", true, "43", true, Some(false)).unwrap();
+        let moved = server_list(&patch).unwrap();
+        assert_eq!(moved.order, ["3", "4", "5", "1", "2"]);
+        assert_eq!(moved.folders, [other, folder]);
+
+        assert!(file_server(&list, [].into_iter(), "42", true, "2", false, Some(false)).is_none());
+        assert!(file_server(&list, [].into_iter(), "42", true, "43", true, None).is_none());
+    }
+
     fn status_only(status: &str) -> String {
         encode_status(&write_status(&[], status, 1))
     }
@@ -938,5 +1275,66 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(settings);
         assert_eq!(read(&encoded).afk_timeout, Some(300));
         assert_eq!(read(&status_only("dnd")).afk_timeout, None);
+    }
+
+    #[test]
+    fn server_privacy_round_trips_and_preserves_other_fields() {
+        // Seed privacy with default_guilds_restricted (field 4 = true) and another
+        // server (99) already restricted for DMs.
+        let mut initial = Vec::new();
+        put_varint(&mut initial, (4 << 3) | VARINT);
+        put_varint(&mut initial, 1);
+        put_bytes(
+            &mut initial,
+            PRIVACY_RESTRICTED_GUILDS,
+            &99u64.to_le_bytes(),
+        );
+
+        let updated = write_server_privacy(
+            &initial,
+            "10",
+            ServerPrivacy {
+                direct_messages: false,
+                message_requests: false,
+                activity_status: false,
+                activity_joining: true,
+            },
+        );
+        let encoded = encode_privacy(&updated);
+        let parsed = read_privacy(&encoded).expect("privacy settings");
+        assert_eq!(parsed.restricted_guilds, ["99", "10"]);
+        assert_eq!(parsed.message_request_restricted_guilds, ["10"]);
+        assert_eq!(parsed.activity_restricted_guilds, ["10"]);
+        assert!(parsed.activity_joining_restricted_guilds.is_empty());
+        assert_eq!(
+            parsed.for_server("10"),
+            ServerPrivacy {
+                direct_messages: false,
+                message_requests: false,
+                activity_status: false,
+                activity_joining: true,
+            }
+        );
+        assert_eq!(
+            parsed.for_server("99"),
+            ServerPrivacy {
+                direct_messages: false,
+                ..ServerPrivacy::default()
+            }
+        );
+        // Unknown/unrelated field 4 stays intact.
+        let raw = privacy_field(&encoded).expect("raw privacy");
+        assert!(
+            fields(&raw).any(|(n, v)| n == 4 && matches!(v, Field::Varint(1))),
+            "preserved unrelated privacy field"
+        );
+
+        // Re-enabling everything for server 10 removes it while keeping server 99.
+        let restored = write_server_privacy(&raw, "10", ServerPrivacy::default());
+        let parsed = read_privacy(&encode_privacy(&restored)).expect("restored");
+        assert_eq!(parsed.restricted_guilds, ["99"]);
+        assert!(parsed.message_request_restricted_guilds.is_empty());
+        assert!(parsed.activity_restricted_guilds.is_empty());
+        assert_eq!(parsed.for_server("10"), ServerPrivacy::default());
     }
 }

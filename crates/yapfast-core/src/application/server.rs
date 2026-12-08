@@ -52,6 +52,7 @@ fn bits(permission: Permission) -> u64 {
         Permission::CreatePrivateThreads => permission::CREATE_PRIVATE_THREADS,
         Permission::ManageMessages => permission::MANAGE_MESSAGES,
         Permission::SendPolls => permission::SEND_POLLS,
+        Permission::SendVoiceMessages => permission::SEND_VOICE_MESSAGES,
         Permission::ManageThreads => permission::MANAGE_THREADS,
         Permission::Connect => permission::CONNECT,
         Permission::Settings => permission::SETTINGS,
@@ -64,6 +65,8 @@ fn bits(permission: Permission) -> u64 {
         Permission::UseExternalEmojis => permission::USE_EXTERNAL_EMOJIS,
         Permission::UseExternalStickers => permission::USE_EXTERNAL_STICKERS,
         Permission::CreateEvents => permission::CREATE_EVENTS,
+        Permission::Administrator => permission::ADMINISTRATOR,
+        Permission::ManageWebhooks => permission::MANAGE_WEBHOOKS,
     }
 }
 
@@ -155,7 +158,12 @@ impl Application {
     /// which Discord's client asks even of Nitro. Until the server's roles
     /// are known, it may.
     pub(super) fn may_use_external(&self, permission: Permission) -> bool {
-        let Some(room) = self.state.selected.as_deref() else {
+        self.may_use_external_in(self.state.selected.as_deref(), permission)
+    }
+
+    /// Whether `room` lets this account use another server's emoji or stickers.
+    pub(super) fn may_use_external_in(&self, room: Option<&str>, permission: Permission) -> bool {
+        let Some(room) = room else {
             return true;
         };
         #[cfg(feature = "discord")]
@@ -289,12 +297,27 @@ impl Application {
     /// Asks Discord to change a server's, channel's or category's
     /// notification settings; snapshots show it once Discord confirms it.
     /// A server's own switches change only for a server, and only while
-    /// Discord is connected.
+    /// Discord is connected. A rail folder, by its id, changes all its
+    /// servers at once.
     pub(super) fn change_notifications(
         &self,
         place: String,
         change: NotificationChange,
     ) -> Vec<Effect> {
+        if self.state.is_folder(&place) {
+            let servers: Vec<String> = self
+                .state
+                .folder_servers(&place)
+                .filter(|server| server.discord)
+                .map(|server| server.id.clone())
+                .collect();
+            if !self.state.discord_online || servers.is_empty() {
+                return vec![];
+            }
+            return vec![Effect::Backend(Command::Discord(
+                DiscordCommand::FolderNotifications { servers, change },
+            ))];
+        }
         let server_only = matches!(
             change,
             NotificationChange::HideMuted(_)

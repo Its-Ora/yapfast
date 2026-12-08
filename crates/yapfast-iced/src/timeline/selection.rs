@@ -25,7 +25,7 @@ pub struct Sel {
 
 /// A piece's report: a press starts a selection, a drag moves its end.
 pub fn select(app: &mut crate::app::App, select: Select) {
-    let (Select::Start(mark, item) | Select::To(mark, item)) = &select;
+    let (Select::Start(mark, _, item) | Select::To(mark, item)) = &select;
     // A selection stays in the timeline it started in.
     let aside = mark.row >= crate::timeline::ASIDE;
     if let (Select::To(..), Some((from, _))) = (&select, &app.timeline.selection)
@@ -45,8 +45,13 @@ pub fn select(app: &mut crate::app::App, select: Select) {
         index: mark.index,
     };
     match select {
-        Select::Start(..) => {
-            app.timeline.selection = Some((at.clone(), at));
+        Select::Start(_, end, _) => {
+            let to = Sel {
+                line: end.line,
+                index: end.index,
+                ..at.clone()
+            };
+            app.timeline.selection = Some((at, to));
             app.timeline.selecting = true;
         }
         Select::To(..) => {
@@ -249,9 +254,12 @@ mod tests {
             unread_start: false,
             highlighted: false,
             last: true,
+            group_end: true,
+            group: Arc::from(""),
             body: Arc::new(body_of(&message, 0, 0, 0, |_| false)),
             date: None,
             time: Arc::default(),
+            forward_time: None,
         };
         assert!(look.body.parts.len() > 300, "{}", look.body.parts.len());
         let start = Mark {
@@ -284,9 +292,11 @@ mod tests {
                 preview: None,
                 preview_failed: false,
                 placement: yapfast_core::chat::Placement::Message,
+                from_embed: false,
                 gif: None,
                 spoiler: false,
                 video: false,
+                audio: false,
                 url: None,
                 description: None,
             }],
@@ -299,9 +309,12 @@ mod tests {
             unread_start: false,
             highlighted: false,
             last: true,
+            group_end: true,
+            group: Arc::from(""),
             body: Arc::new(body_of(&message, 0, 0, 0, |_| false)),
             date: None,
             time: Arc::default(),
+            forward_time: None,
         };
         let mark = |row, part| Mark {
             row,

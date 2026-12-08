@@ -33,6 +33,7 @@ pub struct Ctx<'a> {
     /// What `layout.json` keeps, and the themes it offers.
     pub layout: &'a Layout,
     pub themes: &'a Themes,
+    pub pace: crate::themes::Pace,
     /// The account's card, as the rail's foot shows it.
     pub account: &'a Account,
     /// Which build this is.
@@ -79,6 +80,7 @@ pub struct Ctx<'a> {
     pub playback: &'a crate::playback::Playback,
     /// The keys held, which a message's hover bar swaps its actions by.
     pub modifiers: iced::keyboard::Modifiers,
+    pub delete_held: bool,
     /// The open room is in a server, and what the conversation's header
     /// shows of it.
     pub in_server: bool,
@@ -114,6 +116,10 @@ pub struct Open {
     /// conversation.
     pub members: bool,
     pub aside: bool,
+    /// The Inbox and Help in the conversation's header, while Discord's
+    /// bar leaves them out, and whether the inbox is open
+    /// (`window_bar::header_tools`).
+    pub header_tools: Option<bool>,
 }
 
 /// What a screen asks of the root, after its update: the whole list of
@@ -122,6 +128,8 @@ pub struct Open {
 pub enum Request {
     /// A screen the window opened closes, its own close run.
     Close(Screen),
+    /// Settings open on a section, as a profile's editor in them asks.
+    OpenSettings(crate::settings::Section),
     /// The menu open, if any, closes.
     CloseMenus,
     /// The call's popups close, and the signal's pointer is let go.
@@ -130,8 +138,16 @@ pub enum Request {
     Focus(Focus),
     /// A preference changed that others show: each screen hears of it.
     Changed(Pref),
+    /// A different theme was deliberately applied. Unlike a live preview or
+    /// option refresh, this also emits the package's applied cue/effect.
+    ThemeApplied,
     /// The window's title bar: the system's, or Yapfast's own.
     TitleBar(bool),
+    /// Discord's bar, or its parts in Yapfast's own title bar, or none.
+    DiscordBar(bool),
+    /// See-through changed: the window is made again or the desktop asked
+    /// again for its blur.
+    SeeThrough,
     /// A look at the releases, telling of a newer one if `true`.
     LookForUpdates(bool),
     /// The pictures in view are asked for, as a list scrolls.
@@ -158,6 +174,12 @@ pub enum Request {
         user: String,
         location: &'static str,
     },
+    /// The menu of the games detection has found, where the pointer was
+    /// pressed, to choose one never to show.
+    DetectedGamesMenu,
+    /// What the desktop says of reduced motion is read again, for
+    /// Accessibility's Sync with computer setting.
+    ReadSystemMotion,
 }
 
 /// Where the keys go.
@@ -197,6 +219,7 @@ pub enum Pref {
     /// The theme chosen, or the one a screen previews: the window shows
     /// it again.
     Theme,
+    DesktopIcon(crate::desktop::IconTarget),
     /// Noise suppression chosen: the call's switch puts back the last one
     /// that wasn't off.
     Noise,

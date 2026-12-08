@@ -98,7 +98,7 @@ fn viewer_sound(before: &voice::State, after: &voice::State) -> Option<Sound> {
         let mine = state.sharing.as_ref().map(|_| None);
         let watched = state
             .watching
-            .as_ref()
+            .iter()
             .map(|watching| Some(watching.user.clone()));
         mine.into_iter().chain(watched).collect()
     };
@@ -253,9 +253,31 @@ impl Application {
                         .any(|person| &person.id == user && person.streaming)
             });
         match self.state.pending_watch.take_if(|_| ready) {
-            Some((_, user)) => self.voice_command(voice::Command::Watch(user)),
+            Some((_, user)) => self.watch(user, false),
             None => vec![],
         }
+    }
+
+    /// Watches `user`'s stream as Discord's client does (`STREAM_WATCH`'s
+    /// `allowMultiple`): while none or one other is watched, in place of
+    /// it; `alongside` those watched, or while two or more are, beside
+    /// them.
+    pub(super) fn watch(&mut self, user: String, alongside: bool) -> Vec<Effect> {
+        let watching = &self.state.voice.watching;
+        let mut commands: Vec<voice::Command> = if alongside || watching.len() >= 2 {
+            Vec::new()
+        } else {
+            watching
+                .iter()
+                .filter(|watching| watching.user != user)
+                .map(|watching| voice::Command::StopWatching(watching.user.clone()))
+                .collect()
+        };
+        commands.push(voice::Command::Watch(user));
+        commands
+            .into_iter()
+            .flat_map(|command| self.voice_command(command))
+            .collect()
     }
 
     /// A call command, with the sound of muting or deafening in a call.
@@ -263,7 +285,7 @@ impl Application {
         let connected = self.state.voice.phase == Phase::Connected;
         let sound = match &command {
             _ if !connected => None,
-            voice::Command::Deafen(true) => Some(Sound::Deafen),
+            voice::Command::Deafen(true) | voice::Command::DeafenUnmuted => Some(Sound::Deafen),
             // Unmuting undeafens too.
             voice::Command::Deafen(false) | voice::Command::Mute(false)
                 if self.state.voice.deafened =>
@@ -309,6 +331,7 @@ impl Application {
                             muted: true,
                             deafened: false,
                             server_muted: false,
+                            speaking_blocked: false,
                             server_deafened: false,
                             speaking: false,
                             connected: true,
@@ -350,17 +373,28 @@ impl Application {
             voice::Command::Microphone(id) => self.state.voice.microphone = Some(id),
             voice::Command::Speaker(id) => self.state.voice.speaker = Some(id),
             voice::Command::Camera(id) => self.state.voice.camera = Some(id),
+            voice::Command::StreamAudio(audio) => self.state.voice.share_audio(audio),
             voice::Command::Mute(muted) => {
                 if !muted {
                     self.state.voice.deafened = false;
                 }
                 self.state.voice.muted = muted;
+                self.state.voice.unmute_on_undeafen = false;
             }
-            voice::Command::Deafen(deafened) => {
-                self.state.voice.deafened = deafened;
-                if deafened {
-                    self.state.voice.muted = true;
+            voice::Command::Deafen(false) => {
+                let voice = &mut self.state.voice;
+                voice.deafened = false;
+                // The user's own mute is as it was before deafening.
+                if std::mem::take(&mut voice.unmute_on_undeafen) {
+                    voice.muted = false;
                 }
+            }
+            command @ (voice::Command::Deafen(true) | voice::Command::DeafenUnmuted) => {
+                let voice = &mut self.state.voice;
+                voice.unmute_on_undeafen |=
+                    !voice.muted || matches!(command, voice::Command::DeafenUnmuted);
+                voice.deafened = true;
+                voice.muted = true;
             }
             _ => {}
         }

@@ -14,7 +14,7 @@ use std::{
 };
 
 use iced::{
-    Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme,
+    Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, Vector,
     advanced::{
         Clipboard, Layout, Shell, Widget,
         graphics::text::{Paragraph, cosmic_text},
@@ -51,8 +51,8 @@ pub struct Mark {
 /// have moved.
 #[derive(Clone, Debug)]
 pub enum Select {
-    /// A press on text: a new selection starts here.
-    Start(Mark, Arc<str>),
+    /// A press on text starts a selection at a point or over a range.
+    Start(Mark, Mark, Arc<str>),
     /// The pointer, dragging, is over this place.
     To(Mark, Arc<str>),
 }
@@ -61,6 +61,10 @@ pub enum Select {
 /// tells it of each of the window's redraws while its span is laid out,
 /// and draws it where the span is.
 pub trait Moving {
+    /// Whether it plays only under the pointer and `cursor` is over it,
+    /// its top left at `at` and in `viewport`.
+    fn hovered(&self, at: Point, viewport: &Rectangle, cursor: mouse::Cursor) -> bool;
+
     /// A redraw at `now`, with the picture's top left at `at`: the frame
     /// that fell due is made, if the picture is in `viewport`, and when
     /// the next falls due is said.
@@ -68,11 +72,12 @@ pub trait Moving {
         &self,
         at: Point,
         viewport: &Rectangle,
+        cursor: mouse::Cursor,
         now: std::time::Instant,
     ) -> Option<std::time::Instant>;
 
     /// Draws the frame showing, its top left at `at`.
-    fn draw(&self, renderer: &mut Renderer, at: Point);
+    fn draw(&self, renderer: &mut Renderer, at: Point, viewport: &Rectangle, cursor: mouse::Cursor);
 }
 
 /// The part of the selection within one piece.
@@ -82,6 +87,71 @@ pub enum Part {
     All,
     /// From and to, as line and byte.
     Range((usize, usize), (usize, usize)),
+}
+
+/// Extra copies behind shaped text for a theme's shadow, glow,
+/// outline and embossed edge. This stays independent of the kit [`Theme`]
+/// so package-only decoration does not enlarge Wired's theme boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextLight {
+    pub shadow: Option<(Color, Vector)>,
+    pub glow: Option<(Color, f32)>,
+    pub outline: Option<(Color, f32)>,
+    pub emboss: bool,
+}
+
+pub(crate) fn draw_light(
+    renderer: &mut Renderer,
+    paragraph: &Paragraph,
+    at: Point,
+    viewport: Rectangle,
+    light: TextLight,
+) {
+    use iced::advanced::text::Renderer as _;
+
+    let mut draw = |offset: Vector, color: Color| {
+        renderer.fill_paragraph(paragraph, at + offset, color, viewport);
+    };
+    if let Some((color, offset)) = light.shadow {
+        draw(offset, color);
+    }
+    if light.emboss {
+        draw(
+            Vector::new(-1.0, -1.0),
+            Color::from_rgba8(255, 255, 255, 0.35),
+        );
+        draw(Vector::new(1.0, 1.0), Color::from_rgba8(0, 0, 0, 0.5));
+    }
+    let around = [
+        Vector::new(-1.0, 0.0),
+        Vector::new(1.0, 0.0),
+        Vector::new(0.0, -1.0),
+        Vector::new(0.0, 1.0),
+        Vector::new(-0.707, -0.707),
+        Vector::new(0.707, -0.707),
+        Vector::new(-0.707, 0.707),
+        Vector::new(0.707, 0.707),
+    ];
+    if let Some((color, reach)) = light.glow.filter(|(_, reach)| *reach > 0.0) {
+        // Slint builds the soft edge from a wide and a half-wide stroked
+        // copy in this colour (the theme's at a third of its alpha). Here
+        // each stroke is eight shifted copies, which pile up where they
+        // overlap: each takes the share that eight of them make up to it.
+        let each = Color {
+            a: 1.0 - (1.0 - color.a).powf(1.0 / around.len() as f32),
+            ..color
+        };
+        for radius in [reach, reach / 2.0] {
+            for direction in around {
+                draw(direction * radius, each);
+            }
+        }
+    }
+    if let Some((color, width)) = light.outline.filter(|(_, width)| *width > 0.0) {
+        for direction in around {
+            draw(direction * width, color);
+        }
+    }
 }
 
 impl Part {
@@ -131,7 +201,12 @@ pub struct Piece<'a, M> {
     size: f32,
     line_height: f32,
     color: Color,
+    light: TextLight,
+    hover_effect: Option<crate::elide::HoverTextEffect>,
     fill: bool,
+    /// Wraps at the width it's given though it takes only its own width
+    /// (a bubble's words, which hug them).
+    wraps: bool,
     /// A press here starts a selection; the author's starts a click instead.
     starts: bool,
     /// A selection is being dragged: the pointer's place over this piece is
@@ -171,6 +246,13 @@ impl<'a, M> Piece<'a, M> {
                     )
                 })
                 .hash(&mut hasher);
+            span.size.map(|size| size.0.to_bits()).hash(&mut hasher);
+            span.line_height
+                .map(|height| match height {
+                    LineHeight::Relative(times) => (0u8, times.to_bits()),
+                    LineHeight::Absolute(pixels) => (1, pixels.0.to_bits()),
+                })
+                .hash(&mut hasher);
         }
         Self {
             on_link,
@@ -184,7 +266,10 @@ impl<'a, M> Piece<'a, M> {
             size: 16.0,
             line_height: 22.0,
             color: Color::WHITE,
+            light: TextLight::default(),
+            hover_effect: None,
             fill: false,
+            wraps: false,
             starts: true,
             dragging: false,
             selected: Part::None,
@@ -236,9 +321,14 @@ impl<'a, M> Piece<'a, M> {
         self
     }
 
+    /// Its text's size and line height. Text laid out at another size,
+    /// as the text size setting changes, is laid out again.
     pub fn size(mut self, size: f32, line_height: f32) -> Self {
         self.size = size;
         self.line_height = line_height;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (self.stamp, size.to_bits(), line_height.to_bits()).hash(&mut hasher);
+        self.stamp = hasher.finish();
         self
     }
 
@@ -247,8 +337,27 @@ impl<'a, M> Piece<'a, M> {
         self
     }
 
+    /// Draws theme light behind this shaped paragraph without changing its
+    /// layout, links, selection or inline pictures.
+    pub fn light(mut self, light: TextLight) -> Self {
+        self.light = light;
+        self
+    }
+
+    pub fn hover_effect(mut self, effect: crate::elide::HoverTextEffect) -> Self {
+        self.hover_effect = Some(effect);
+        self
+    }
+
     pub fn fill(mut self) -> Self {
         self.fill = true;
+        self
+    }
+
+    /// Wraps its words at the width it's given, while it takes only the
+    /// width they need (see [`Piece::fill`] for one that takes it all).
+    pub fn wraps(mut self) -> Self {
+        self.wraps = true;
         self
     }
 
@@ -264,10 +373,59 @@ impl<'a, M> Piece<'a, M> {
         self
     }
 
+    /// The moving picture under `cursor` that plays only under the
+    /// pointer, by its place among the piece's and its span's region.
+    fn moving_under(
+        &self,
+        paragraph: &Paragraph,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<(usize, usize)> {
+        if self.moving.is_empty() || !cursor.is_over(bounds) {
+            return None;
+        }
+        self.moving
+            .iter()
+            .enumerate()
+            .find_map(|(place, (index, moving))| {
+                paragraph
+                    .span_bounds(*index)
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, region)| {
+                        region.x < bounds.width
+                            && moving.hovered(
+                                square_in(bounds, *region).position(),
+                                viewport,
+                                cursor,
+                            )
+                    })
+                    .map(|(region, _)| (place, region))
+            })
+    }
+
     /// The link under `at`, from the piece's top left.
     fn link_at(&self, paragraph: &Paragraph, at: iced::Vector) -> Option<&'a str> {
         let index = paragraph.hit_span(Point::new(at.x, at.y))?;
         self.spans.get(index)?.link
+    }
+
+    fn underlined_link(
+        &self,
+        paragraph: &Paragraph,
+        cursor: mouse::Cursor,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+    ) -> Option<usize> {
+        let at = cursor
+            .position_over(bounds)
+            .filter(|at| viewport.contains(*at))?;
+        let index = paragraph.hit_span(Point::ORIGIN + (at - bounds.position()))?;
+        let link = self.spans.get(index)?.link?;
+        self.unlined
+            .is_none_or(|prefix| !link.starts_with(prefix))
+            .then_some(index)
     }
 
     fn mark(&self, paragraph: &Paragraph, at: Point, bounds: Rectangle) -> Mark {
@@ -301,9 +459,23 @@ struct State {
     version: iced::advanced::graphics::text::Version,
     width: f32,
     paragraph: Paragraph,
+    /// The same glyph layout with every span's own colour cleared, so an
+    /// theme light pass can tint links, mentions and ordinary runs as
+    /// one silhouette without changing their shaping.
+    light: Paragraph,
     /// The last place reported while dragging, so moving within a glyph
     /// reports nothing.
     reported: Option<Mark>,
+    last_click: Option<mouse::Click>,
+    hovered: bool,
+    hovered_link: Option<usize>,
+    /// The moving picture under the pointer that plays only there, by its
+    /// place among the piece's and its span's region.
+    moving_hovered: Option<(usize, usize)>,
+    started: Option<std::time::Instant>,
+    hover_text: Option<String>,
+    hover_paragraph: Option<Paragraph>,
+    hover_light: Option<Paragraph>,
 }
 
 impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
@@ -328,7 +500,16 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
             version: Default::default(),
             width: -1.0,
             paragraph: Paragraph::default(),
+            light: Paragraph::default(),
             reported: None,
+            last_click: None,
+            hovered: false,
+            hovered_link: None,
+            moving_hovered: None,
+            started: None,
+            hover_text: None,
+            hover_paragraph: None,
+            hover_light: None,
         })
     }
 
@@ -344,7 +525,26 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
             .read()
             .expect("font system")
             .version();
+        if state.stamp != self.stamp {
+            state.last_click = None;
+        }
+        // A scramble left over from an effect now off (Readable text, an
+        // unfocused window that rests), or from another author's text in a
+        // reused slot, is dropped: the plain text shows.
+        if (self.hover_effect.is_none() || state.stamp != self.stamp) && state.started.is_some() {
+            state.started = None;
+            state.hover_text = None;
+            state.hover_paragraph = None;
+            state.hover_light = None;
+        }
         if state.stamp != self.stamp || state.version != version {
+            let mut light_spans = self.spans.clone();
+            for span in &mut light_spans {
+                // Covered spoiler text stays invisible in the light passes.
+                if span.color.is_none_or(|color| color.a > 0.0) {
+                    span.color = None;
+                }
+            }
             state.paragraph = Paragraph::with_spans(text::Text {
                 content: self.spans.as_slice(),
                 bounds: Size::new(width, f32::INFINITY),
@@ -354,7 +554,22 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
                 align_x: text::Alignment::Default,
                 align_y: iced::alignment::Vertical::Top,
                 shaping: text::Shaping::Advanced,
-                wrapping: if self.fill {
+                wrapping: if self.fill || self.wraps {
+                    Wrapping::WordOrGlyph
+                } else {
+                    Wrapping::None
+                },
+            });
+            state.light = Paragraph::with_spans(text::Text {
+                content: light_spans.as_slice(),
+                bounds: Size::new(width, f32::INFINITY),
+                size: Pixels(self.size),
+                line_height: LineHeight::Absolute(Pixels(self.line_height)),
+                font: REGULAR,
+                align_x: text::Alignment::Default,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: text::Shaping::Advanced,
+                wrapping: if self.fill || self.wraps {
                     Wrapping::WordOrGlyph
                 } else {
                     Wrapping::None
@@ -365,6 +580,7 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
             state.width = width;
         } else if state.width != width {
             state.paragraph.resize(Size::new(width, f32::INFINITY));
+            state.light.resize(Size::new(width, f32::INFINITY));
             state.width = width;
         }
         let bounds = state.paragraph.min_bounds();
@@ -415,13 +631,25 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
     ) {
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+        ) {
+            let hovered = self.underlined_link(&state.paragraph, cursor, bounds, viewport);
+            if state.hovered_link != hovered {
+                state.hovered_link = hovered;
+                shell.request_redraw();
+            }
+        }
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                state.reported = None;
                 if let Some(at) = cursor.position_over(bounds)
                     && viewport.contains(at)
                 {
                     // A press on a link follows it.
                     if let Some(link) = self.link_at(&state.paragraph, at - bounds.position()) {
+                        state.last_click = None;
                         // Where the pointer is in the window, for a card to open beside.
                         let window = cursor.land().position().unwrap_or(at);
                         if let Some(spot) = self.spot {
@@ -449,9 +677,34 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
                         return;
                     };
                     let mark = self.mark(&state.paragraph, at, bounds);
+                    let click = mouse::Click::new(at, mouse::Button::Left, state.last_click);
+                    state.last_click = Some(click);
+                    let line = state
+                        .paragraph
+                        .buffer()
+                        .lines
+                        .get(mark.line)
+                        .map_or("", |line| line.text());
+                    let range = match click.kind() {
+                        mouse::click::Kind::Single => mark.index..mark.index,
+                        mouse::click::Kind::Double => {
+                            crate::widgets::select::word_at(line, mark.index)
+                        }
+                        mouse::click::Kind::Triple => 0..line.len(),
+                    };
+                    let from = Mark {
+                        index: range.start,
+                        ..mark
+                    };
+                    let to = Mark {
+                        index: range.end,
+                        ..mark
+                    };
                     state.reported = Some(mark);
-                    shell.publish((self.on_select)(Select::Start(mark, item)));
+                    shell.publish((self.on_select)(Select::Start(from, to, item)));
                     shell.capture_event();
+                } else {
+                    state.last_click = None;
                 }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
@@ -464,40 +717,107 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
                 }
             }
             Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                state.moving_hovered =
+                    self.moving_under(&state.paragraph, bounds, viewport, cursor);
                 for (index, moving) in &self.moving {
                     for region in state.paragraph.span_bounds(*index) {
+                        if region.x >= bounds.width {
+                            continue;
+                        }
                         let at = square_in(bounds, region).position();
-                        if let Some(due) = moving.redraw(at, viewport, *now) {
+                        if let Some(due) = moving.redraw(at, viewport, cursor, *now) {
                             shell.request_redraw_at(due);
                         }
                     }
                 }
-            }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) if self.dragging => {
-                // The pointer as the scrollable translates it (the event's own
-                // position is the window's).
-                let Some(position) = cursor.land().position() else {
-                    return;
-                };
-                // Over this piece, or beside it at its height: the text
-                // fills the row, so it takes the gutter and the margin; the
-                // author and time take only what's over them, and the time
-                // what's right of it.
-                let level = position.y >= bounds.y && position.y < bounds.y + bounds.height;
-                let beside = match self.part {
-                    part if part >= FIRST_PART => true,
-                    0 => position.x < bounds.x + bounds.width,
-                    _ => position.x >= bounds.x,
-                };
-                if level
-                    && beside
-                    && viewport.contains(position)
-                    && let Some(item) = &self.item
+                if let (Some(effect), Some(started)) = (self.hover_effect, state.started)
+                    && let Some(first) = self.spans.first()
                 {
-                    let mark = self.mark(&state.paragraph, position, bounds);
-                    if state.reported != Some(mark) {
-                        state.reported = Some(mark);
-                        shell.publish((self.on_select)(Select::To(mark, item.clone())));
+                    let elapsed = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+                    let (shown, active) =
+                        (effect.render)(&first.text, elapsed, effect.duration_ms, effect.seed);
+                    if active {
+                        if state.hover_text.as_deref() != Some(shown.as_str()) {
+                            let mut h_span = first.clone();
+                            h_span.text = std::borrow::Cow::Owned(shown.clone());
+                            let mut l_span = h_span.clone();
+                            l_span.color = None;
+                            let h_spans = [h_span];
+                            let l_spans = [l_span];
+                            let make = |s| {
+                                Paragraph::with_spans(text::Text {
+                                    content: s,
+                                    bounds: Size::new(state.width.max(1.0), f32::INFINITY),
+                                    size: Pixels(self.size),
+                                    line_height: LineHeight::Absolute(Pixels(self.line_height)),
+                                    font: REGULAR,
+                                    align_x: text::Alignment::Default,
+                                    align_y: iced::alignment::Vertical::Top,
+                                    shaping: text::Shaping::Advanced,
+                                    wrapping: Wrapping::None,
+                                })
+                            };
+                            state.hover_paragraph = Some(make(&h_spans));
+                            state.hover_light = Some(make(&l_spans));
+                            state.hover_text = Some(shown);
+                        }
+                        shell.request_redraw_at(*now + effect.every);
+                    } else {
+                        state.started = None;
+                        state.hover_text = None;
+                        state.hover_paragraph = None;
+                        state.hover_light = None;
+                    }
+                }
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.moving_hovered.take().is_some() {
+                    shell.request_redraw();
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                // Repainted only when the pointer goes onto or off one.
+                let moving_hovered = self.moving_under(&state.paragraph, bounds, viewport, cursor);
+                if moving_hovered != state.moving_hovered {
+                    state.moving_hovered = moving_hovered;
+                    shell.request_redraw();
+                }
+                if self.hover_effect.is_some() {
+                    let over = cursor.is_over(bounds);
+                    if over && !state.hovered {
+                        state.hovered = true;
+                        state.started = Some(std::time::Instant::now());
+                        shell.request_redraw();
+                    } else if !over && state.hovered {
+                        state.hovered = false;
+                    }
+                }
+                if self.dragging {
+                    // The pointer as the scrollable translates it (the event's own
+                    // position is the window's).
+                    let Some(position) = cursor.land().position() else {
+                        return;
+                    };
+                    // Over this piece, or beside it at its height: the text
+                    // fills the row, so it takes the gutter and the margin; the
+                    // author and time take only what's over them, and the time
+                    // what's right of it.
+                    let level = position.y >= bounds.y && position.y < bounds.y + bounds.height;
+                    let beside = match self.part {
+                        part if part >= FIRST_PART => true,
+                        0 => position.x < bounds.x + bounds.width,
+                        _ => position.x >= bounds.x,
+                    };
+                    if level
+                        && beside
+                        && viewport.contains(position)
+                        && let Some(item) = &self.item
+                    {
+                        let mark = self.mark(&state.paragraph, position, bounds);
+                        if state.reported != Some(mark) {
+                            state.reported = Some(mark);
+                            shell.publish((self.on_select)(Select::To(mark, item.clone())));
+                        }
                     }
                 }
             }
@@ -518,6 +838,70 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
         use iced::advanced::{Renderer as _, text::Renderer as _};
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
+        // Inline code's and spoilers' grounds, struck text's line, and the
+        // line under the link the pointer is on, as iced's rich text draws
+        // them.
+        let hovered = self.underlined_link(&state.paragraph, cursor, bounds, viewport);
+        let translation = bounds.position() - Point::ORIGIN;
+        // Struck text's and the hovered link's lines go over the selection,
+        // as a browser paints text decoration over `::selection`.
+        let mut lines: Vec<(Rectangle, Color)> = Vec::new();
+        for (index, span) in self.spans.iter().enumerate() {
+            let under = hovered == Some(index);
+            if span.highlight.is_none() && !span.strikethrough && !under {
+                continue;
+            }
+            // Only what shows of the paragraph: one that doesn't wrap runs
+            // on past the piece, which its container clips.
+            let shown = bounds.expand(4.0);
+            let regions: Vec<Rectangle> = state
+                .paragraph
+                .span_bounds(index)
+                .into_iter()
+                .filter_map(|region| {
+                    (region + translation)
+                        .intersection(&shown)
+                        .map(|region| region - translation)
+                })
+                .collect();
+            if let Some(highlight) = span.highlight {
+                for region in &regions {
+                    let region = Rectangle::new(
+                        region.position() - iced::Vector::new(span.padding.left, span.padding.top),
+                        region.size() + Size::new(span.padding.x(), span.padding.y()),
+                    );
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: region + translation,
+                            border: highlight.border,
+                            ..Default::default()
+                        },
+                        highlight.background,
+                    );
+                }
+            }
+            let size = span.size.map_or(self.size, |size| size.0);
+            let baseline = size + (self.line_height - size) / 2.0;
+            let color = span.color.unwrap_or(self.color);
+            for region in &regions {
+                let mut line = |y: f32| {
+                    lines.push((
+                        Rectangle::new(
+                            region.position() + translation + iced::Vector::new(0.0, y),
+                            Size::new(region.width, 1.0),
+                        ),
+                        color,
+                    ));
+                };
+                if under {
+                    line(baseline - size * 0.08);
+                }
+                if span.strikethrough {
+                    line(baseline - size / 2.0 + size * 0.2);
+                }
+            }
+        }
+        // Draw selection over span backgrounds so it shows on inline code.
         let range = match self.selected {
             Part::None => None,
             Part::All => Some((
@@ -564,88 +948,45 @@ impl<M> Widget<M, Theme, Renderer> for Piece<'_, M> {
                 }
             }
         }
-        // Inline code's and spoilers' grounds, struck text's line, and the
-        // line under the link the pointer is on, as iced's rich text draws
-        // them.
-        let hovered = cursor
-            .position_in(bounds)
-            .and_then(|at| state.paragraph.hit_span(at))
-            .filter(|&index| {
-                self.spans.get(index).is_some_and(|span| {
-                    span.link.is_some_and(|link| {
-                        self.unlined.is_none_or(|prefix| !link.starts_with(prefix))
-                    })
-                })
-            });
-        let translation = bounds.position() - Point::ORIGIN;
-        for (index, span) in self.spans.iter().enumerate() {
-            let under = hovered == Some(index);
-            if span.highlight.is_none() && !span.strikethrough && !under {
-                continue;
-            }
-            // Only what shows of the paragraph: one that doesn't wrap runs
-            // on past the piece, which its container clips.
-            let shown = bounds.expand(4.0);
-            let regions: Vec<Rectangle> = state
-                .paragraph
-                .span_bounds(index)
-                .into_iter()
-                .filter_map(|region| {
-                    (region + translation)
-                        .intersection(&shown)
-                        .map(|region| region - translation)
-                })
-                .collect();
-            if let Some(highlight) = span.highlight {
-                for region in &regions {
-                    let region = Rectangle::new(
-                        region.position() - iced::Vector::new(span.padding.left, span.padding.top),
-                        region.size() + Size::new(span.padding.x(), span.padding.y()),
-                    );
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: region + translation,
-                            border: highlight.border,
-                            ..Default::default()
-                        },
-                        highlight.background,
-                    );
-                }
-            }
-            let size = span.size.map_or(self.size, |size| size.0);
-            let baseline = size + (self.line_height - size) / 2.0;
-            let color = span.color.unwrap_or(self.color);
-            for region in &regions {
-                let mut line = |y: f32| {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle::new(
-                                region.position() + translation + iced::Vector::new(0.0, y),
-                                Size::new(region.width, 1.0),
-                            ),
-                            ..Default::default()
-                        },
-                        color,
-                    );
-                };
-                if under {
-                    line(baseline - size * 0.08);
-                }
-                if span.strikethrough {
-                    line(baseline - size / 2.0 + size * 0.2);
-                }
-            }
+        for (bounds, color) in lines {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    ..Default::default()
+                },
+                color,
+            );
         }
-        renderer.fill_paragraph(&state.paragraph, bounds.position(), self.color, *viewport);
+        let active_light = state.hover_light.as_ref().unwrap_or(&state.light);
+        let active_para = state.hover_paragraph.as_ref().unwrap_or(&state.paragraph);
+        draw_light(
+            renderer,
+            active_light,
+            bounds.position(),
+            *viewport,
+            self.light,
+        );
+        renderer.fill_paragraph(active_para, bounds.position(), self.color, *viewport);
         for (index, picture) in &self.pictures {
             for region in state.paragraph.span_bounds(*index) {
+                if region.x >= bounds.width {
+                    continue;
+                }
                 let at = square_in(bounds, region);
                 crate::widgets::draw_picture(renderer, picture, at, [0.0; 4], 1.0);
             }
         }
         for (index, moving) in &self.moving {
             for region in state.paragraph.span_bounds(*index) {
-                moving.draw(renderer, square_in(bounds, region).position());
+                if region.x >= bounds.width {
+                    continue;
+                }
+                moving.draw(
+                    renderer,
+                    square_in(bounds, region).position(),
+                    viewport,
+                    cursor,
+                );
             }
         }
     }

@@ -1,5 +1,9 @@
 # Chat UI
 
+This guide describes shared chat behaviour and the current iced window.
+For the client modules, widgets and headless UI tests, start with
+[the client guide](client/README.md).
+
 The chat window for Matrix and Discord, laid out after Discord's client.
 Matrix messages are sent through the SDK's Markdown feature, and the window
 lays formatted text out itself (`crates/yapfast-iced/src/markdown.rs`).
@@ -42,7 +46,13 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   the focus again. A keyboard layout without Latin letters uses the key in
   K's place. Before a search it lists the last eight conversations opened
   this session, of either network, then the Discord places this account
-  uses most, fifteen at most and not the one open. A search lists up to 50
+  uses most, fifteen at most and not the one open, headed "Previous
+  Channels"; then, under "Mentions", the conversations that mention this
+  account and aren't listed already, most mentions first
+  (`AppState::switcher_mentions`). With "Search DMs with the quick
+  switcher" on (Settings > Messages, `dm_search_switcher`, off by default),
+  the DM list's box at its top is Discord's "Find or start a conversation",
+  a button that opens it, rather than a filter. A search lists up to 50
   conversations and servers, ranked as Forward To ranks them
   ([Forwarding](discord/messages.md#forwarding)), and those as good by name;
   `@` finds people, `#` text channels, `!` voice channels and `*` servers.
@@ -57,6 +67,20 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   what's typed. Escape in the box clears it and ends the search, keeping the
   focus there; in an empty box it lets go. A keyboard layout without Latin
   letters uses the key in F's place.
+- Peek at a channel or DM without opening it, a Yapfast addition that
+  Discord doesn't have. With "Peek at channels" on in Settings > Messages
+  (`peek_channels` in `layout.json`, off by default), holding Alt alone over
+  a row of the channel list or the DM list shows its newest six messages
+  beside the row, as the pins show them, newest at the bottom. Letting go
+  of Alt, or leaving the row, closes it, and its rows go. A channel Yapfast
+  keeps in memory and that's up to date answers from there; any other asks
+  Discord once for six (`GET /channels/{id}/messages?limit=6`), which aren't
+  kept, and its pictures show only if they're kept already. Nothing is
+  opened and no read goes to Discord: the peek reads no channel, so it stays
+  unread with its mentions. Not over the open channel, a locked one, a
+  voice channel without a chat, a forum or a Matrix room. Alt is read from the
+  window's modifier keys wherever the focus is, and counts as let go when
+  the window loses the focus.
 - Restore each server's last selected channel and the last selected DM. Yapfast
   keeps each server's channel in `layout.json`, so after a restart a server
   opens its last channel; a server opened for the first time shows its top one.
@@ -101,7 +125,9 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   sending a message, or a newer page that reaches the newest shows the
   newest again, as Yapfast kept them, and leaving the conversation lets the
   window go. A jump to a conversation that isn't open opens it at the
-  message.
+  message. Scrolling up past the 200 messages a Discord channel keeps makes
+  such a window too, as Discord's client does past 120, so the pill shows
+  there as well.
 - Recover encryption keys or recheck verification performed in another client.
 - Send only from a cross-signed device into a joined encrypted room. Existing
   plaintext rooms are read-only.
@@ -134,8 +160,13 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
 - Use the keyboard for messages: Up in an empty composer edits your last
   message; Alt+Up moves into the messages, where arrows step (the message
   the keys are on has a marigold edge down its left), Enter opens the
-  menu, + reacts, R replies, E edits, Delete deletes, C copies, F forwards,
-  Alt+Enter marks a Discord message unread and Escape returns to the composer.
+  menu, A or + reacts, R replies, E edits, Delete deletes, C copies, L copies
+  its link, F forwards, T opens or starts its thread, U or Alt+Enter marks a
+  Discord message unread and Escape returns to the composer. A message's right-click menu shows the
+  same keys at its rows' right ends, as Slack's does, and pressing one while
+  it's open chooses that row. With "Number keys for quick reactions" on in
+  Settings > Messages (off by default), 1 to 4 add its four quick reactions,
+  each numbered in its corner.
 - Type where no field takes it, as after a menu closes, and the key goes to the
   end of the composer used last, the channel's or the thread's beside it, which
   takes the focus, as in Discord; Backspace and Delete too, and Tab with nothing
@@ -165,13 +196,14 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
 - Mention someone by typing `@` and picking from the room's members. The
   message links to them (`[Name](https://matrix.to/#/@user:server)`) and lists
   them in `m.mentions`, so their client notifies them. Who else is typing
-  shows just above the composer, gently pulsing, after three dots under the
-  avatars that rise in turn, and Yapfast tells the room while you type unless a
+  shows in its own strip over the composer, the names strong, after three
+  dots that pulse in turn, and Yapfast tells the room while you type unless a
   setting turns it off.
 - Hover or click a message for its toolbar: your three most used reactions, Add
   reaction, Edit on your own message or Reply on someone else's, Forward on a
-  message that can be forwarded, and More. The toolbar stays while the menu,
-  picker or delete question it opened is open. An author's name is underlined
+  message that can be forwarded, and More. The toolbar and the message's hover
+  tint stay while the menu, picker or delete question it opened is open, so a
+  right click's menu shows which message it's for. An author's name is underlined
   under the pointer; a click on it or the avatar opens their card.
   More, or a right click on the message, opens a menu with your four most used
   reactions, Add reaction, View Reactions, Edit, Reply, Forward, Create Thread
@@ -183,9 +215,15 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   [Discord](discord/messages.md#mark-unread-and-message-links)). View Reactions appears once a message has reactions,
   Copy selection while text is selected, and Edit on your own messages only.
   Delete appears on your own messages, and on anyone's for a Discord moderator
-  with Manage Messages. Until you have reacted, the most used reactions are 👍,
-  ❤️, 😂 and 🎉. Yapfast counts the reactions you add, not the ones you remove,
-  in `layout.json` on this computer. A custom emoji among them shows the
+  with Manage Messages. In a Discord room the quick reactions are the ones
+  your account reacts with most, as all of Discord's clients rank them (an
+  account that never reacted starts from 💯, 👍 and 👎, as Discord seeds it),
+  then those you added in Yapfast, then 💯, 😆 and 💖, as Discord's client
+  fills them. Emoji that can't be used in the room, or that Yapfast can't
+  draw (a custom emoji from a server you left), are left out. Elsewhere,
+  until you have reacted, they are 👍, ❤️, 😂 and 🎉. Yapfast counts the
+  reactions you add, not the ones you remove, in `layout.json` on this
+  computer. A custom emoji among them shows the
   picture the application keeps of it, fetched for the toolbar when it isn't
   there yet, as after a restart, rather than the picker's own, which goes when
   the picker closes. The icons have tooltips and accessible
@@ -226,7 +264,7 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   keep their size and their spacing as it widens, so what the width has over
   stays at the row's end. Each emoji is drawn from Twemoji's picture of it,
   which is the artwork Discord's client uses and which the program carries
-  (`vendor/twemoji`, CC-BY 4.0), taken once from the Twemoji font's PNG at
+  (`assets/twemoji`, CC-BY 4.0), taken once from the Twemoji font's PNG at
   its own 72px and shrunk by area to the pixels a cell draws
   (`paint::emoji`), in the renderer's own pixel format, so a frame copies it
   without scaling. It lists only the emoji Twemoji has a picture for. A
@@ -293,8 +331,11 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   [Discord](discord/messages.md#gifs).
 - A Stickers tab in the same picker, and a sticker button of its own, on
   Discord: a search field, then the collections down the left to jump between
-  — Frequently Used with a clock's own icon, the open server's, whose icon
-  leads its name, then Discord's default packs — and their stickers as 96px
+  — Favorites with a star, Frequently Used with a clock's own icon (both the
+  Discord account's, as the emoji's are), every server's, the open one's first
+  and the rest in the order of the server list, whose icon leads its name,
+  then Discord's default packs, found by the search by their names
+  too — and their stickers as 96px
   tiles in the picker's columns under the collection's name, as the emoji's
   own are. A click sends the sticker as a message of its own. Discord's packs
   and the open server's stickers are anyone's; another server's need Nitro,
@@ -310,13 +351,16 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   still on the frame they were showing, and go on from there when the
   window has the focus again. Animated emoji stop too when nobody has
   touched the window for 15 seconds and while it is minimised, and go on
-  from the frame they stopped on. Settings' "Play GIFs, emoji and stickers",
-  at Always, plays them unfocused, but not while minimised, and at Never
-  keeps them all still. An animated custom emoji plays in message text,
-  in its reaction, in the quick reactions over a message and in its menu,
-  in the emoji picker's grid and on its card; in a status, a bio, a
-  topic, a search's results, the picker's rail and foot and the `:`
-  suggestions it shows its first frame. Only those in view play, and an
+  from the frame they stopped on. Accessibility's Animations choice, at
+  Always, plays them unfocused, but not while minimised; at Never keeps them
+  all still; and at On hover plays one only while the pointer is over it in
+  the focused window, showing a still frame otherwise. Its Animate GIFs,
+  Animate stickers, Animate emoji and Animate other images switches keep
+  each kind still on its own. An animated custom emoji plays in message text,
+  in its reaction and the Reactions window, in the quick reactions over a
+  message and in its menu, in the emoji picker's grid and on its card; in a
+  status, a bio, a topic, a search's results, the picker's rail and foot and
+  the `:` suggestions it shows its first frame. Only those in view play, and an
   emoji shown many times at one size is decoded once.
 - Who reacted, as in Discord's client: half a second on a reaction shows a
   tooltip, ":tada: reacted by Ann, Bo, Cy, and 2 others", naming the first
@@ -355,7 +399,9 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   which stay as they were; one message is edited at a time. Saving text that
   is empty asks whether to delete the message, as Delete does, unless the
   message has files, and saving text that changed nothing just closes the
-  field. The thread beside the channel edits its messages the same way.
+  field. Saving turns the `@Name` of anyone the message mentioned back into
+  their mention, even someone no longer suggested (a name two of them share
+  stays text). The thread beside the channel edits its messages the same way.
   Starting an edit, from the message's Edit button, its menu, E, or Up in an empty
   composer, gives the field the keys and scrolls the row into view, and keeps
   it there as the field grows.
@@ -371,9 +417,8 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   uploads!" past ten files with those waiting, "Your files are too powerful"
   with "Max file size is 20.00 MB please." for a file past the limit, and
   "Invalid file type" for a folder. winit takes drops on X11 and Windows; on
-  Wayland, where it has none, Yapfast keeps a data device for each seat on
-  winit's own connection, which a small thread watches, and takes
-  `text/uri-list`. A drop is taken only where the composer can take files;
+  Wayland, where it has none, the data device of Iced's clipboard takes
+  `text/uri-list` (`vendor/smithay-clipboard`). A drop is taken only where the composer can take files;
   files pasted into a message already carrying ten are refused with "A
   message carries up to 10 files." They wait above the text as tiles, with a
   preview for pictures and an
@@ -441,8 +486,11 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   reads the conversation and takes the banner away, leaving the divider. A
   Discord channel places it by message order; when every loaded message is
   unread, it opens on a window of the messages around the last read one,
-  where the bar counts those loaded with a plus ("50+ new messages"). A
-  Matrix room places it after the event its read receipt is on, once that
+  where the bar counts those loaded with a plus ("50+ new messages").
+  Replying from that window shows the newest messages, which can leave the
+  divider above everything loaded; the banner then stays, counting with a
+  plus, until the conversation is left, and clicking it brings the divider
+  back. A Matrix room places it after the event its read receipt is on, once that
   event is in the loaded timeline.
 - Highlight messages that call on the user with a faint gold tint and a gold
   edge on the left, as Discord does: a mention of them, of a Discord role
@@ -456,7 +504,9 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   always, as Discord's client does; one with its ping off only while it's
   new. Matrix's push rules decide which messages mention the user; a reply
   stays a mention when its text has their user ID or a link to it, or
-  @room. Their own messages are never highlighted. Yapfast counts unread
+  @room. Their own messages are highlighted only when they name the user
+  themselves on Discord, as Discord's client does, which never notifies of
+  them. Yapfast counts unread
   messages on this device; for a room that isn't open, sync often delivers
   only the newest event, so Yapfast shows that something is
   unread rather than how much.
@@ -512,11 +562,20 @@ both answer xdg-decoration with server-side, and only KWin draws one. So
 LXQt, LXDE,
 Budgie, Pantheon, Deepin, COSMIC, Unity and Enlightenment get Yapfast's bar,
 and a tiling compositor such as Hyprland, sway or niri, or any desktop not
-listed, keeps whatever the desktop draws, which may be nothing. "Use the
-system title bar" in Appearance overrides it either way
+listed, keeps whatever the desktop draws, which may be nothing. There, and
+under any desktop's title bar, Discord's bar stays without the window's
+buttons, as Discord's client always shows it: where you are, back and
+forward, Inbox and Help; it neither moves nor resizes the window. Settings → Window's
+"Show Discord's bar under it", shown while the system title bar is used and
+on by default, takes it away for the desktop's bar alone (`discord_bar` in
+`layout.json`), as GNOME's own bar over it makes two; with Yapfast's own bar
+the same setting reads "Show Discord's bar in it" and leaves a 22px bar with
+the window's buttons alone. Either way the Inbox and Help move to the
+channel's header, the inbox opening under it. "Use the
+system title bar" on the same page overrides it either way
 (`system_title_bar` in `layout.json`) and applies at once. Each window is
 made with the desktop's frame or without it, so the window is made again
-when the setting changes, with Settings still open on Appearance: where the
+when the setting changes, with Settings still open on Window: where the
 desktop draws no frame, as on GNOME and
 Weston, winit draws one, and adding it to a maximized window or taking it
 off makes the window larger or smaller than maximized, for which Weston ends
@@ -530,7 +589,8 @@ full screen, as a call's stage is, the bar goes.
 The window follows Discord's arrangement:
 
 - A 72px server rail. Each server is a circle that becomes a rounded square,
-  with a white pill at the rail edge for hover, selection or unread activity.
+  with a pill at the rail edge for hover, selection or unread activity, in
+  the theme's text colour or its own `pill` ([themes](themes.md)).
   The server of a call this account is in, joining included, shows a white
   speaker on green at its icon's top right, so the call stays in sight from
   anywhere; a closed folder shows it for its servers. A Discord server
@@ -547,9 +607,8 @@ The window follows Discord's arrangement:
   Notification settings, whose submenu picks All messages, Only @mentions
   or Nothing, with the level that applies under it, and ticks Suppress
   @everyone and @here and Suppress all role @mentions; Hide muted
-  channels, a box to tick; Edit server profile, which opens the member
-  menu's nickname dialog for one's own nickname there, where the account
-  may change it; where the account may manage channels, Create channel
+  channels, a box to tick; Edit server profile, which opens Settings'
+  Profiles on one's profile in that server; where the account may manage channels, Create channel
   and Create category; and, in red, Leave server, which asks first and
   isn't offered to the server's owner.
 - A sidebar, 304px wide until its right edge is dragged (180px to 380px,
@@ -574,7 +633,9 @@ The window follows Discord's arrangement:
   DMs show the person's avatar. Participants of the call you are in appear under
   its voice channel, with a green ring while they speak and a muted icon; for
   Discord, who is in every other voice channel shows too, with a LIVE tag for a
-  screen share and a camera icon. You, in a channel on another client such as
+  screen share and a camera icon; in the channel of your call, so does anyone its
+  voice server says is connected whom the gateway hasn't reported (see
+  [Who is in voice](discord/voice.md#who-is-in-voice-and-where-they-went-missing)). You, in a channel on another client such as
   your phone, show dimmed until hovered, without icons, and the tooltip says
   "Connected on another client". Every row takes the hover tone, and clicking
   someone opens their profile card beside the row, as Discord's popout does;
@@ -611,7 +672,7 @@ The window follows Discord's arrangement:
   channels leaves them out, but for the open one and those that mention you.
   Removing a friend and blocking ask first. Matrix links go through
   matrix.to. Arrow keys, Home and End move through the menu, Tab steps
-  down and Shift+Tab up, Right opens a submenu and Left leaves it, Enter
+  down and Shift+Tab up, Right opens a submenu and Left leaves or folds it, Enter
   chooses, and Escape closes it.
 - Inviting opens a dialog with a link Discord made at once, lasting 7 days
   and working any number of times, a button that copies it, and a line on
@@ -630,7 +691,9 @@ The window follows Discord's arrangement:
   `channel_settings.rs` beside it.
 - Menus (`crates/yapfast-iced/src/menus.rs`) are as wide as their rows'
   text needs, 224px at least, and each row may open a submenu of its own,
-  beside the menu, or on its left near the window's right edge. A row can
+  beside the menu, or on its left near the window's right edge, or, with
+  Settings > Appearance > Submenus on "Fold down", folded down under it
+  inside the menu, one at a time. A row can
   carry a second line under its text, such as the level a notification
   submenu has chosen, a check in place of its icon for the current choice,
   or a box to tick. Ticking leaves the menu open. A row can show greyed, as a
@@ -644,7 +707,7 @@ The window follows Discord's arrangement:
   and whose channel line under them opens the call, as Discord's does (see
   [The call's channel line](discord/voice.md#the-calls-channel-line)); then
   the account panel with avatar, status, mute and deafen during a call, and settings (account,
-  theme, audio devices, message text size, clock, link previews and folding long messages, notifications,
+  theme, accessibility (text size, reduced motion and animations), audio devices, clock, link previews, folding long messages and peeking, notifications,
   sounds, reconnect, sign out). A caret beside mute and deafen opens a
   device menu (see [Persistent voice channels](voice.md)); the input menu
   shows a local level meter. While you speak in
@@ -683,7 +746,7 @@ The window follows Discord's arrangement:
   their roles in a submenu of checkboxes, and Time out, Kick and Ban last, in
   red, as this account's permissions and its rank against theirs allow, then
   Copy ID; see [Discord](discord/servers.md#a-server-members-menu). One's own
-  has Edit server profile, which opens the profile editor on one's profile
+  has Edit server profile, which opens Settings' Profiles on one's profile
   in that server. In a Discord
   server's call, or under a voice channel, their volume sits above that
   menu, which adds a Mute just for you, Move to and, in red, Server mute,
@@ -707,10 +770,10 @@ The window follows Discord's arrangement:
   and round mute, deafen and leave controls.
 
 DM Sans (SIL Open Font License, embedded in the binary; see
-`crates/yapfast-iced-kit/fonts/README.md`) sets all text in four weights and
-an italic. The palette is layered graphite with one
-marigold accent for selection and primary actions, red only for mentions and
-destructive actions, and green only for live voice. Avatars get one of eight
+`docs/third-party/fonts.md`) sets all text in four weights and
+an italic. The default theme is Bonfire; Yap uses layered graphite with a
+marigold accent for selection and primary actions. See [themes](themes.md)
+for the built-in palettes and custom themes. Avatars get one of eight
 tints from the person's name.
 
 Network operations run on the existing two-worker Tokio runtime. The UI
@@ -732,9 +795,15 @@ offline sending across a restart, and messages missed while a room was
 closed. Run them after `scripts/test-stack up`:
 
 ```sh
-nix develop path:./nix --command cargo test --locked --profile fast -p
-yapfast-core matrix_chat::tests -- --ignored --test-threads=1
+nix develop path:./nix --command cargo test --locked --profile fast -p yapfast-core \
+  --features matrix matrix_chat::tests -- --ignored --test-threads=1 \
+  --skip fixture_conversation --skip opening_a_discord_channel_leaves_the_matrix_room_unread
 ```
+
+The cross-network test also needs [fake Discord](../CONTRIBUTING.md#build-and-test).
+With both services running and `YAPFAST_DISCORD_TEST_SERVER` set, replace
+`matrix_chat::tests` and the two `--skip` options with the individual test
+filter `opening_a_discord_channel_leaves_the_matrix_room_unread` before `--`.
 
 To check the window by hand, see [Seeing the app](building.md#seeing-the-app).
 The native file dialogs need an XDG portal, which `scripts/ui-session` doesn't
@@ -749,12 +818,30 @@ none of the system's emoji fonts. DM Sans then Twemoji are the fallbacks
 every text tries. So an emoji in any text, a name, a status, a reaction or
 the composer's draft, draws Twemoji's picture, a flag, a keycap or a skin
 tone joined into its one picture by the font's ligatures; symbols the UI
-typeface lacks that have an emoji form, such as ♥, show as Twemoji's.
+typeface lacks that have an emoji form, such as ♥, show as Twemoji's. A
+cluster that asks to be an emoji, one by default (⚽, 🌸) or with variation
+selector 16 (©️, ↔️), a keycap (1️⃣), a flag or a skin tone, takes Twemoji's
+picture ahead of DM Sans and the script's font (`is_emoji` in `fonts.rs`,
+`vendor/cosmic-text` patch 5): DM Sans has ©, ®, ™, ↔, ↕ and the digits as
+text. Without a selector those stay text, as Unicode has them.
 
 A character DM Sans and Twemoji lack, such as the styled letters of Unicode's
 mathematical alphabets that Discord names use (𝓯𝓪𝓷𝓬𝔂), takes the system's
 font for it, loaded the first time the shaper can't draw it (`char_fonts` in
-`fonts.rs`): fontconfig's best match on Linux; on Windows, which has no
-fontconfig, the first of Segoe UI, Segoe UI Symbol, Cambria Math, Segoe UI
-Historic, Gadugi, Ebrima, Microsoft Himalaya, MS Gothic, SimSun-ExtB and
-Segoe UI Emoji whose character map has it.
+`fonts.rs`): fontconfig's best match on Linux, or, when that lacks one of a
+cluster's characters, the first of its ranked list that has them all; on
+Windows, which has no fontconfig, the first of Segoe UI, Segoe UI Symbol,
+Cambria Math, Segoe UI Historic, Gadugi, Ebrima, Microsoft Himalaya, Nirmala
+UI, Leelawadee UI, Myanmar Text, Mongolian Baiti, Microsoft Yi Baiti,
+Microsoft Tai Le, Microsoft New Tai Lue, Microsoft PhagsPa, Javanese Text,
+Sylfaen, MV Boli, MS Gothic, SimSun-ExtB and Segoe UI Emoji whose character
+map has it, then the fonts the person installed for themselves. The
+characters a page brings are looked up side by side, not one after
+another. A Han ideograph, kana or hangul
+tries Microsoft YaHei, Microsoft JhengHei, Yu Gothic, Malgun Gothic and SimSun
+before those, as do the vertical and CJK compatibility forms (︱ and ︲, which
+Discord channel names put between an emoji and the name; Common script, and in
+no other Windows font): the font for the locale's language, such as Yu Gothic for
+Japanese, lacks many of the others' ideographs, which showed as boxes beside
+the ones it has (issue #192). No CJK font is bundled, and one is opened only
+when a character falls through to it.

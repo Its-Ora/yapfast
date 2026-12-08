@@ -2,22 +2,63 @@
 //! bar, author, title, text, fields, pictures and footer.
 
 use iced::{
-    Color, Element, Length, Padding, Point, Size,
-    widget::{button, column, container, row, text},
+    Alignment, Color, Element, Length, Padding, Point, Size,
+    widget::{Space, button, column, container, row, text},
 };
 use yapfast_core::chat::{self, ChatMessage, Placement};
 
 use crate::{
     app::Message,
     controls,
-    fonts::{MEDIUM, SEMIBOLD},
+    fonts::{MEDIUM, REGULAR, SEMIBOLD},
     markdown::Look,
     media::{self, Fit, Gallery, Shot},
+    pictures::Icon,
     style::{hex, rounded},
     timeline::EmbedText,
 };
 
 use super::{EMBED_BAR, EMBED_PADDING, EMBED_PARTS, EMBED_WIDTH, PICTURE_RADIUS, THUMBNAIL};
+
+/// A card whose embeds this account may remove, with Discord's `×` past its
+/// top right corner while the pointer is on the card, `width` the room it
+/// has. Discord's client hangs
+/// the button 20 px outside the card, in the message's right padding, and
+/// shows it on the card's hover only; here it takes 20 px beside the card,
+/// which narrows only a card that would fill the message's width. Discord's
+/// pictures and GIFs shown on their own, without a card, have no button.
+pub(super) fn with_suppress<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    index: usize,
+    card: Element<'a, Message>,
+    width: f32,
+) -> Element<'a, Message> {
+    let theme = ctx.look.theme;
+    let button: Element<'a, Message> = ctx
+        .look
+        .icon_button(
+            Icon::X,
+            "",
+            Message::Timeline(crate::timeline::Event::SuppressEmbeds(ctx.row_item(index))),
+        )
+        .size(SUPPRESS_BUTTON, 16)
+        .ink(theme.secondary)
+        .into();
+    // The card is held to the room the button leaves, so a card that would
+    // fill the message's width doesn't take the button's place.
+    let card = container(card).max_width((width - SUPPRESS_BUTTON).max(1.0));
+    let base = row![card, Space::new().width(SUPPRESS_BUTTON)].width(Length::Shrink);
+    // 2 px over the card's top, as Discord's `top: -2px`; the card starts
+    // 4 px down.
+    let over = container(button)
+        .padding(Padding::ZERO.top(2))
+        .width(Length::Fill)
+        .align_x(Alignment::End);
+    crate::widgets::Hover::new(base, over).into()
+}
+
+/// The suppress button's side: Discord's 16 px icon with 2 px round it.
+const SUPPRESS_BUTTON: f32 = 20.0;
 
 /// What a message whose only content is a card says while link previews are
 /// off.
@@ -45,15 +86,20 @@ pub(super) fn hidden_card(message: &ChatMessage) -> Option<String> {
 /// A link preview or bot card: behind a bar of its colour, its site,
 /// author, title (a link to its page), description, fields (inline ones
 /// sharing a row), its large picture and its footer.
-pub(super) fn embed<'a>(
+pub(crate) fn embed<'a>(
     ctx: crate::ctx::Ctx<'a>,
     index: usize,
     message: &'a ChatMessage,
     place: usize,
     embed: &'a chat::Embed,
     laid: &'a EmbedText,
+    width: f32,
 ) -> Element<'a, Message> {
     let theme = ctx.look.theme;
+    let theme_embeds = ctx
+        .themes
+        .content(&theme.id, ctx.layout.theme_content.contains(&theme.id))
+        .is_some_and(|c| c.embeds == yapfast_core::themes::content::Follow::Theme);
     let small = |size: f32, ink: Color| Look {
         size,
         line_height: (size * 1.3).round(),
@@ -64,28 +110,41 @@ pub(super) fn embed<'a>(
         + crate::piece::PartNo::try_from(place * 16)
             .unwrap_or(0)
             .min(EMBED_PARTS - 16);
-    let mut card = column![].spacing(8).width(Length::Fill);
+    // As wide as what's in it, as Discord's card is, up to `EMBED_WIDTH`.
+    let mut card = column![].spacing(8);
     if !embed.provider.is_empty() {
         card = card.push(
-            container(text(embed.provider.as_str()).size(12).color(theme.text))
-                .padding(Padding::ZERO.bottom(1)),
+            container(
+                text(embed.provider.as_str())
+                    .size(theme.type_size("small", 12.0))
+                    .font(theme.font("small", crate::fonts::REGULAR))
+                    .color(theme.text),
+            )
+            .padding(Padding::ZERO.bottom(1)),
         );
     }
     if !embed.author.is_empty() {
         card = card.push(
             text(embed.author.as_str())
-                .size(14)
-                .font(MEDIUM)
+                .size(theme.type_size("names", 14.0))
+                .font(theme.font("names", MEDIUM))
                 .color(theme.text),
         );
     }
     if !embed.title.is_empty() {
-        let title = text(embed.title.as_str()).size(16).font(SEMIBOLD);
+        let title = text(theme.heading(&embed.title).into_owned())
+            .size(theme.type_size("headings", 16.0))
+            .font(theme.font("headings", SEMIBOLD));
         card = card.push(
             container(if embed.url.is_empty() {
                 Element::from(title.color(theme.text))
             } else {
-                button(title.color(theme.link))
+                let link_ink = if theme_embeds {
+                    theme.accent_text()
+                } else {
+                    theme.link
+                };
+                button(title.color(link_ink))
                     .padding(0)
                     .on_press(Message::Link(embed.url.clone(), Point::ORIGIN))
                     .style(|_, _| button::Style::default())
@@ -132,7 +191,7 @@ pub(super) fn embed<'a>(
         .iter()
         .position(|attachment| attachment.placement == Placement::Thumbnail(place));
     // Its padding, and a thumbnail beside the text, take from the room.
-    let room = (crate::message::content_width_of(ctx, index).min(EMBED_WIDTH)
+    let room = (width.min(EMBED_WIDTH)
         - EMBED_PADDING
         - if thumbnail.is_some() {
             THUMBNAIL + 16.0
@@ -152,7 +211,12 @@ pub(super) fn embed<'a>(
         );
     }
     if !embed.footer.is_empty() {
-        card = card.push(text(embed.footer.as_str()).size(12).color(theme.text));
+        card = card.push(
+            text(embed.footer.as_str())
+                .size(theme.type_size("small", 12.0))
+                .font(theme.font("small", REGULAR))
+                .color(theme.text),
+        );
     }
     let mut beside = row![card].spacing(16);
     if let Some(at) = thumbnail {
@@ -172,7 +236,7 @@ pub(super) fn embed<'a>(
     }
     // Discord's dark card has a 1px line round it, in a step above its
     // ground, that its bar covers on the left.
-    let (bar_ink, ground, line) = if theme.bonfire {
+    let (stock_bar, stock_ground, line) = if theme.bonfire {
         (
             embed.color.map_or(hex(0x3a3a40), hex),
             hex(0x242429),
@@ -181,6 +245,26 @@ pub(super) fn embed<'a>(
     } else {
         (embed.color.map_or(theme.edge, hex), theme.sidebar, None)
     };
+    let bar_ink = if theme_embeds {
+        theme.accent
+    } else {
+        stock_bar
+    };
+    let surface = yapfast_core::themes::package::art::ArtSurface::Embed;
+    let decorated =
+        ctx.themes.decorates(&theme.id, surface) || theme.package_paint("embed").is_some();
+    let ground = if decorated {
+        Color::TRANSPARENT
+    } else {
+        stock_ground
+    };
+    let line = line.filter(|_| !decorated);
+    let mut border = theme.surface_border("embed", 4.0, 0.0, Color::TRANSPARENT);
+    let outline_fallback = border;
+    if theme.outline("embed").is_some() {
+        border.width = 0.0;
+    }
+    let shadow = theme.surface_shadow("embed", iced::Shadow::default());
     let inset = if line.is_some() { 1.0 } else { 0.0 };
     let body = container(
         container(beside)
@@ -201,12 +285,30 @@ pub(super) fn embed<'a>(
     let shown = row![controls::bar(bar_ink, EMBED_BAR, Length::Fill), body].height(Length::Shrink);
     let edge = line.unwrap_or(ground);
     // Discord leaves 3px under an embed, measured against its next message.
-    container(
+    let shown = container(
         container(shown)
             .max_width(EMBED_WIDTH)
             .clip(true)
-            .style(move |_| rounded(edge, 4)),
+            .style(move |_| iced::widget::container::Style {
+                background: Some(edge.into()),
+                border,
+                shadow,
+                ..Default::default()
+            }),
     )
-    .padding(Padding::ZERO.top(4).bottom(3))
-    .into()
+    .padding(Padding::ZERO.top(4).bottom(3));
+    let shown = crate::theme_art::surface(shown, ctx, surface);
+    let shown = crate::theme_art::outlined(
+        shown,
+        ctx,
+        yapfast_core::themes::layout::BorderPlace::Embed,
+        "embed",
+        4.0,
+        outline_fallback.width,
+        outline_fallback.color,
+    );
+    // A theme's ground, art or outline round the card takes the room it's
+    // given, so the card's cap holds them too: else a packaged theme's card
+    // runs to the timeline's right edge in a wide window.
+    container(shown).max_width(EMBED_WIDTH).into()
 }

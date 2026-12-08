@@ -22,7 +22,7 @@ use crate::{
     api::Api,
     cache,
     event::Event,
-    gateway::{Closed, Dispatch, Gateway, Reconnects, TooManyIdentifies},
+    gateway::{Closed, Dispatch, Gateway, Invalidated, Reconnects, TooManyIdentifies},
     member_list::Presence,
     message::{self, Names},
     ready,
@@ -57,6 +57,13 @@ pub(super) struct Shared {
     /// kept through reconnecting.
     pub(super) viewing: Option<(String, String)>,
     pub(super) beside: Option<(String, String)>,
+    /// Who the voice server says is in this account's call, which outlasts
+    /// a new gateway session's voice states.
+    pub(super) heard: Option<super::tracker::Heard>,
+    /// Version state from the last READY, sent in IDENTIFY's `client_state`.
+    pub(super) client_state: ready::ClientState,
+    /// Unread and notification state saved beside `client_state` for partial READY.
+    pub(super) saved_unreads: crate::unread::SavedUnreads,
 }
 
 pub(super) async fn run(
@@ -91,7 +98,13 @@ pub(super) async fn run(
                 shared.activity.borrow().as_deref().filter(|_| playing),
                 music.as_deref(),
             );
-            Gateway::connect(&token, shared.presence.clone(), &mut reconnects).await
+            Gateway::connect(
+                &token,
+                shared.presence.clone(),
+                shared.client_state.identify_json(),
+                &mut reconnects,
+            )
+            .await
         };
         let connected = tokio::select! {
             connected = connect => connected,
@@ -100,8 +113,11 @@ pub(super) async fn run(
         let (error, up) = match connected {
             Ok((gateway, ready)) => {
                 if let Some(refreshed) = ready::auth_token(&ready) {
-                    token = refreshed.to_owned();
-                    relogin(&shared.api, &token).await;
+                    let earlier = std::mem::replace(&mut token, refreshed.to_owned());
+                    relogin(&shared.api, &earlier, &token).await;
+                }
+                if let Some(own) = ready::own_account(&ready) {
+                    tokio::spawn(remember_account(token.clone(), own));
                 }
                 let started = tokio::time::Instant::now();
                 let ended = connected_session(gateway, ready, &mut requests, &mut shared).await;
@@ -142,10 +158,15 @@ pub(super) async fn run(
         });
         let wait = tokio::time::sleep(reconnects.wait(&error, up));
         tokio::pin!(wait);
+        let earliest_retry = Instant::now() + Duration::from_secs(2);
         loop {
             tokio::select! {
                 () = &mut wait => break,
                 request = requests.recv() => match request {
+                    Some(Request::Reconnect) if !error.is::<Invalidated>() => {
+                        let deadline = wait.deadline().min(earliest_retry);
+                        wait.as_mut().reset(deadline);
+                    }
                     Some(request) => refuse(request, &mut shared),
                     None => return,
                 },
@@ -154,20 +175,34 @@ pub(super) async fn run(
     }
 }
 
-/// Discord refreshed the login in READY, and the one Yapfast identified with
-/// is to go: requests, identifying again, the credential store and the
-/// files kept all take the new one. The gateway takes it from READY itself.
-async fn relogin(api: &Api, token: &str) {
+/// Discord refreshed the login, in READY or in its answer to a changed
+/// username, and the one Yapfast identified with is to go: requests,
+/// identifying again, the credential store and the files kept all take the
+/// new one. The gateway takes it from READY itself.
+pub(super) async fn relogin(api: &Api, earlier: &str, token: &str) {
     tracing::info!("Discord refreshed the login");
     api.relogin(token);
-    let token = token.to_owned();
+    let (earlier, token) = (earlier.to_owned(), token.to_owned());
     let stored = tokio::task::spawn_blocking(move || {
-        cache::relogin(&token);
-        token::store(&token)
+        cache::relogin(&earlier, &token);
+        // The account this login belonged to takes it, whichever is active now.
+        token::refresh(&earlier, &token)
     })
     .await;
     if let Ok(Err(error)) = stored {
         tracing::warn!(%error, "could not save Discord's refreshed login");
+    }
+}
+
+/// Keeps the account's username, name and avatar with its login, for the
+/// account switcher to show before it connects.
+async fn remember_account(token: String, own: ready::OwnAccount) {
+    let kept = tokio::task::spawn_blocking(move || {
+        token::describe(&token, &own.username, &own.name, &own.avatar)
+    })
+    .await;
+    if let Ok(Err(error)) = kept {
+        tracing::warn!(%error, "could not keep the account's name for the switcher");
     }
 }
 
@@ -184,9 +219,18 @@ fn refuse(request: Request, shared: &mut Shared) {
             shared.viewing = channel.clone().map(|channel| (guild.clone(), channel));
             shared.lists.view_offline(&shared.snapshots, guild, channel);
         }
+        Request::MemberRows {
+            guild,
+            channel,
+            first,
+            last,
+        } => {
+            shared.lists.wants((&guild, &channel), first, last);
+        }
         Request::Beside { guild, thread } => {
             shared.beside = thread.map(|thread| (guild, thread));
         }
+        Request::Heard(heard) => shared.heard = heard,
         // The next session shows it once it connects.
         Request::Inactive(since, show_idle) => {
             shared.inactive = since.map(|since| (since, show_idle));
@@ -220,7 +264,18 @@ async fn connected_session(
     let Some(me) = ready::user_id(&ready).map(str::to_owned) else {
         return Ended::Failed(anyhow!("Discord's READY had no user"));
     };
-    let mut tracker = Tracker::from_ready(me, &ready, shared.names.clone());
+    let earlier = shared.snapshots.borrow().servers.clone();
+    // The tracker's unreads take over; the saved ones come back when the
+    // session ends, rather than lasting through it beside them.
+    let saved_unreads = std::mem::take(&mut shared.saved_unreads);
+    let mut tracker = Tracker::from_ready_with_cache(
+        me,
+        &ready,
+        shared.names.clone(),
+        &earlier,
+        Some(&saved_unreads),
+    );
+    drop(saved_unreads);
     shared
         .spotify
         .send_if_modified(|accounts| accounts.keep(&tracker.me, &ready["connected_accounts"]));
@@ -229,22 +284,32 @@ async fn connected_session(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+    shared.client_state = ready::ClientState::from_ready(
+        &ready,
+        &shared.client_state,
+        tracker.unreads.highest_last_message_id(),
+        &tracker.servers,
+    );
     // READY can contain tens of megabytes of JSON. Only the parsed account
     // state is needed while connected; release the payload before waiting.
     drop(ready);
     trim_startup_heap();
-    tracker.keep_unavailable(&shared.snapshots.borrow().servers);
+    tracker.keep_unavailable(&earlier);
     // Only what's kept of the earlier servers stays: held to the end of
     // this function, they would last as long as the session.
-    let earlier = shared.snapshots.borrow().servers.clone();
     for (guild, channel) in shared.viewing.iter().chain(&shared.beside) {
         tracker.keep_thread(&earlier, guild, channel);
     }
     drop(earlier);
+    shared
+        .client_state
+        .retain_servers(&tracker.servers, tracker.unreads.highest_last_message_id());
+    cache::keep_ready_state(shared.client_state.clone(), tracker.unreads.save());
     if let Some((guild, channel)) = &shared.viewing {
         tracker.view(guild, Some(channel));
     }
     tracker.beside(shared.beside.as_ref().map(|(_, thread)| thread.as_str()));
+    tracker.hear(shared.heard.clone());
     shared.snapshots.send_replace(Arc::new(tracker.snapshot()));
     // Discord's client counts every command index out of date in a new
     // session.
@@ -272,6 +337,7 @@ async fn connected_session(
         mentions: mpsc::unbounded_channel(),
     };
     if let Err(error) = session.connect().await {
+        session.save_ready_state();
         return Ended::Failed(error);
     }
     session.run(requests).await
@@ -346,6 +412,18 @@ impl Session<'_> {
             .await
     }
 
+    fn save_ready_state(&mut self) {
+        self.shared.saved_unreads = self.tracker.unreads.save();
+        self.shared.client_state.retain_servers(
+            &self.tracker.servers,
+            self.tracker.unreads.highest_last_message_id(),
+        );
+        cache::keep_ready_state(
+            self.shared.client_state.clone(),
+            self.shared.saved_unreads.clone(),
+        );
+    }
+
     async fn run(mut self, requests: &mut mpsc::UnboundedReceiver<Request>) -> Ended {
         loop {
             let done = tokio::select! {
@@ -357,6 +435,7 @@ impl Session<'_> {
                 request = requests.recv() => match request {
                     Some(request) => self.request(request).await,
                     None => {
+                        self.save_ready_state();
                         self.gateway.close().await;
                         return Ended::Dropped;
                     }
@@ -411,6 +490,7 @@ impl Session<'_> {
                 },
             };
             if let Err(error) = done {
+                self.save_ready_state();
                 return Ended::Failed(error);
             }
         }
@@ -420,14 +500,13 @@ impl Session<'_> {
     async fn request(&mut self, request: Request) -> Result<()> {
         let gateway = &mut self.gateway;
         match request {
+            Request::Reconnect => Ok(()),
             Request::Join {
                 guild,
                 channel,
                 reply,
             } => {
-                let sent = gateway
-                    .update_voice_state(server(&guild), Some(&channel), true, false, false)
-                    .await;
+                let sent = gateway.join_voice(server(&guild), &channel).await;
                 self.join.start(guild, channel, reply);
                 sent
             }
@@ -472,12 +551,31 @@ impl Session<'_> {
                 self.publisher.changed();
                 Ok(())
             }
+            Request::Heard(heard) => {
+                self.shared.heard.clone_from(&heard);
+                if self.tracker.hear(heard) {
+                    self.publisher.changed();
+                }
+                Ok(())
+            }
             Request::Beside { guild, thread } => {
                 if self.tracker.beside(thread.as_deref()) {
                     self.publisher.changed();
                 }
                 self.shared.beside = thread.map(|thread| (guild, thread));
                 Ok(())
+            }
+            Request::MemberRows {
+                guild,
+                channel,
+                first,
+                last,
+            } => {
+                let channel = self.tracker.listed_channel(&guild, channel);
+                self.shared
+                    .lists
+                    .rows_in_view(gateway, (&guild, &channel), first, last)
+                    .await
             }
             Request::View { guild, channel } => {
                 self.shared.viewing = channel.clone().map(|channel| (guild.clone(), channel));
@@ -565,6 +663,37 @@ impl Session<'_> {
                 self.publisher.changed();
                 Ok(())
             }
+            Request::FileServer {
+                server,
+                source_folder,
+                target,
+                folder,
+                before,
+                reply,
+            } => {
+                let change =
+                    self.tracker
+                        .file_server(&server, source_folder, &target, folder, before);
+                if change.is_some() {
+                    self.publisher
+                        .publish(&mut self.tracker, &self.shared.lists);
+                }
+                let _ = reply.send(change);
+                Ok(())
+            }
+            Request::Favorites(encoded) => {
+                self.tracker.favorite_settings(&encoded);
+                self.publisher
+                    .publish(&mut self.tracker, &self.shared.lists);
+                Ok(())
+            }
+            Request::RestoreServerList(change) => {
+                if self.tracker.restore_server_list(change) {
+                    self.publisher
+                        .publish(&mut self.tracker, &self.shared.lists);
+                }
+                Ok(())
+            }
             Request::Status(status) => {
                 self.tracker.status = status;
                 self.publisher.changed();
@@ -602,7 +731,34 @@ impl Session<'_> {
                     self.searches.members(gateway, &guild, users, reply).await?;
                 }
                 for users in chunks {
-                    gateway.request_members(&guild, users, None).await?;
+                    gateway.request_members(&guild, users, None, false).await?;
+                }
+                Ok(())
+            }
+            Request::Presence { guild, user, reply } => {
+                self.searches.presence(gateway, &guild, &user, reply).await
+            }
+            Request::MemberRole {
+                guild,
+                mut users,
+                role,
+                add,
+            } => {
+                {
+                    let mut names = self
+                        .shared
+                        .names
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner());
+                    users.retain(|user| names.change_member_role(&guild, user, &role, add));
+                }
+                if !users.is_empty() {
+                    self.shared.lists.members_changed(
+                        &self.tracker,
+                        &guild,
+                        users.iter().map(String::as_str),
+                    );
+                    let _ = self.shared.live.send(Live::Names);
                 }
                 Ok(())
             }
@@ -993,6 +1149,9 @@ mod tests {
             inactive: None,
             viewing: None,
             beside: None,
+            heard: None,
+            client_state: ready::ClientState::default(),
+            saved_unreads: crate::unread::SavedUnreads::default(),
         };
         let (requests, mut received) = mpsc::unbounded_channel();
         let session = tokio::spawn(async move {

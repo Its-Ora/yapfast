@@ -3,7 +3,7 @@
 //! and the server's top.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -14,9 +14,13 @@ use yapfast_core::{
     network::Network,
 };
 
-use crate::{controls::count_badge, looks::Status, pictures::Icon};
+use crate::{
+    controls::count_badge,
+    looks::Status,
+    pictures::{GroupIcon, Icon, room_group_icon},
+};
 
-use super::{DM_ROW, GAP, HEADING, NAV_ROW, PERSON, ROW};
+use super::{DM_ROW, GAP, HEADING, PERSON, ROW, link_height};
 
 /// A conversation's row.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,14 +31,18 @@ pub struct Room {
     pub selected: bool,
     pub unread: bool,
     pub badge: String,
+    /// The mentions the badge counts.
+    pub mentions: u64,
     /// A forum's unread posts, as its row counts them (empty for none).
     pub posts: String,
     pub muted: bool,
     pub locked: bool,
     pub voice: bool,
+    pub voice_limit: Option<std::num::NonZeroU8>,
     /// A DM, with its picture, its person's presence and the line under it.
     pub direct: bool,
     pub avatar: Option<String>,
+    pub group_icon: Option<GroupIcon>,
     pub presence: Option<Presence>,
     pub status: Status,
     /// A DM's person's looks: the decoration round the avatar, the
@@ -53,9 +61,14 @@ pub struct Room {
     /// A DM with a call going on, and a DM pinned to the top.
     pub call: bool,
     pub pinned: bool,
+    /// A DM someone else is typing in, whose avatar shows Discord's typing
+    /// dots in place of its status dot.
+    pub typing: bool,
     /// A thread under its channel, and whether another of its follows.
     pub thread: bool,
     pub thread_continues: bool,
+    /// A parent whose first visible thread follows it.
+    pub has_threads: bool,
     /// Who is in a voice channel, and since when (Unix seconds).
     pub people: Vec<VoicePerson>,
     pub started: Option<u64>,
@@ -68,8 +81,12 @@ pub struct Room {
 
 impl Room {
     /// The row's own height, without the people under it.
-    pub(super) fn row_height(&self) -> f32 {
-        if self.direct { DM_ROW } else { ROW }
+    pub(super) fn row_height(&self, theme: &crate::theme::Theme) -> f32 {
+        // A theme's channel rows size channels; a DM keeps its own row.
+        if self.direct {
+            return DM_ROW;
+        }
+        theme.spacing().channel_row_height.unwrap_or(ROW)
     }
 }
 
@@ -99,6 +116,24 @@ pub enum SideRow {
         collapsed: bool,
     },
     Room(Box<Room>),
+    /// The line over the voice channels a Discord server's list leaves out
+    /// with Show All Channels off, which Discord's client lists after the
+    /// categories: "ACTIVE NOW" under it while that section is folded
+    /// (`active`), or a gap when a channel comes first (`gap`).
+    VoiceStart {
+        active: bool,
+        gap: bool,
+    },
+    /// A category's name over its channels in that section, by its room id.
+    VoiceCategory {
+        name: String,
+        id: String,
+    },
+    /// The section's button: Show All while it's folded, else Hide Voice
+    /// Channels.
+    VoiceToggle {
+        open: bool,
+    },
     /// What the list says when it has no rows.
     Empty(&'static str),
     /// Fork: a DM group's heading, its DMs after it unless folded; the
@@ -122,6 +157,10 @@ pub enum SideRow {
     },
 }
 
+/// What the server's set of folded categories holds while its voice
+/// section shows all its channels: Discord's client folds it by default.
+pub const VOICE_SHOWN: &str = "@voice-shown";
+
 impl SideRow {
     pub fn key(&self) -> String {
         match self {
@@ -132,6 +171,9 @@ impl SideRow {
             SideRow::PinnedEnd => "pinned-end".into(),
             SideRow::Heading { fold, .. } => format!("heading:{fold}"),
             SideRow::Room(room) => room.id.clone(),
+            SideRow::VoiceStart { .. } => "voice-start".into(),
+            SideRow::VoiceCategory { id, .. } => format!("voice-category:{id}"),
+            SideRow::VoiceToggle { .. } => "voice-toggle".into(),
             SideRow::Empty(_) => "empty".into(),
             SideRow::ForkGroup { id, .. } => format!("{}{id}", crate::fork::dm_groups::GROUP),
             SideRow::ForkOthers => "fork-others".into(),
@@ -141,22 +183,42 @@ impl SideRow {
     }
 
     /// The row's height, its gap after included.
-    pub fn height(&self) -> f32 {
-        GAP + match self {
-            SideRow::Screens { .. } => 9.0 + NAV_ROW + GAP + NAV_ROW + 6.0,
+    pub fn height(&self, theme: &crate::theme::Theme, gap: f32) -> f32 {
+        // As Slint, a heading sits 2 px over its first row whatever the
+        // list's gap.
+        let gap = if matches!(
+            self,
+            SideRow::Heading { .. } | SideRow::VoiceStart { .. } | SideRow::VoiceCategory { .. }
+        ) {
+            GAP
+        } else {
+            gap
+        };
+        gap + match self {
+            SideRow::Screens { .. } => 9.0 + link_height(true) + GAP + link_height(true) + 6.0,
             SideRow::DmHeading => 40.0,
-            SideRow::Browse { .. } => 6.0 + ROW + 6.0,
+            SideRow::Browse { .. } => 6.0 + link_height(false) + 6.0,
             SideRow::Pinned => 36.0,
             SideRow::PinnedEnd => 9.0,
-            SideRow::Heading { .. } => HEADING,
+            SideRow::Heading { .. } => theme.spacing().channel_heading_height.unwrap_or(HEADING),
             SideRow::Room(room) => {
-                room.row_height()
+                room.row_height(theme)
                     + if room.people.is_empty() {
                         0.0
                     } else {
                         GAP + room.people.len() as f32 * PERSON + 4.0
                     }
             }
+            // As Discord's client: the line's 9 px, its 40 px label and
+            // 16 px gap; a category's name as tall as a heading; the
+            // button's 44 px.
+            SideRow::VoiceStart { active, gap } => {
+                9.0 + if *active { 40.0 } else { 0.0 } + if *gap { 16.0 } else { 0.0 }
+            }
+            SideRow::VoiceCategory { .. } => {
+                theme.spacing().channel_heading_height.unwrap_or(HEADING)
+            }
+            SideRow::VoiceToggle { .. } => 44.0,
             SideRow::Empty(_) => 40.0,
             SideRow::ForkGroup { .. } | SideRow::ForkOthers | SideRow::ForkServersHeading => {
                 HEADING
@@ -184,9 +246,19 @@ pub struct SideHeader {
     pub invite: bool,
     /// How many boosts it has, while its owner shows the progress bar.
     pub boosts: Option<u32>,
-    /// How many scheduled events it has, while the events row shows: while
+    /// How many scheduled events it has, while its Events row shows: while
     /// it has some, or this account may schedule one, as Discord's.
     pub events: Option<usize>,
+    /// Its Server Boosts row shows: for an administrator, as Discord's.
+    pub boosts_row: bool,
+    /// Its boost level, 0 to 3, and its boosts, which the Server Boosts
+    /// row's dialog shows.
+    pub boost_level: u8,
+    pub boost_count: u32,
+    /// The name opens the server's menu, as Discord's does: a Discord
+    /// server's, outside the preview (as Slint decides). Otherwise it's
+    /// a plain title.
+    pub menu: bool,
 }
 
 /// The header, from the core's state.
@@ -208,7 +280,18 @@ pub fn side_header(app: &Application) -> SideHeader {
                 boosts: server.boosts,
                 events: (!server.events.is_empty() || app.may(id, Permission::CreateEvents))
                     .then_some(server.events.len()),
+                boosts_row: server.discord && app.may(id, Permission::Administrator),
+                boost_level: server.premium_tier.unwrap_or(0),
+                // The goal's count where only it is known, as in the
+                // preview.
+                boost_count: server.boost_count.max(server.boosts.unwrap_or(0)),
+                menu: server.discord && !state.preview,
             }),
+        Navigation::Favorites => SideHeader {
+            server: Some("@favorites".into()),
+            name: "Favorites".into(),
+            ..Default::default()
+        },
         Navigation::DirectMessages => SideHeader::default(),
     }
 }
@@ -260,8 +343,31 @@ pub fn sidebar(
     filter: &str,
     dark: bool,
 ) -> Vec<SideRow> {
-    let cosmetics = state.cosmetics;
-    let direct = state.navigation == Navigation::DirectMessages;
+    sidebar_in(
+        state,
+        &state.navigation,
+        categories,
+        collapsed,
+        filter,
+        dark,
+    )
+}
+
+/// [`sidebar`]'s rows for `navigation`, which a server tree lists while
+/// another place is open: the open one's rows are [`sidebar`]'s.
+pub fn sidebar_in(
+    state: &AppState,
+    navigation: &Navigation,
+    categories: &[ListedCategory],
+    collapsed: &HashMap<String, BTreeSet<String>>,
+    filter: &str,
+    dark: bool,
+) -> Vec<SideRow> {
+    if *navigation == Navigation::Favorites {
+        return favorite_rows(state, collapsed.get("@favorites"), filter, dark);
+    }
+
+    let direct = *navigation == Navigation::DirectMessages;
     let query = filter.to_lowercase();
     // Who is in a voice channel of a server this account is in, as the DM
     // list marks them.
@@ -271,7 +377,7 @@ pub fn sidebar(
         HashMap::new()
     };
     let mut listed: Vec<&ChatRoom> = state
-        .scoped_rooms()
+        .rooms_in(navigation)
         .filter(|room| room.name.to_lowercase().contains(&query))
         .collect();
     // A forum's row counts its posts that are unread, and its badge the
@@ -311,14 +417,42 @@ pub fn sidebar(
                 .unwrap_or(usize::MAX)
         });
     }
-    let server = match &state.navigation {
+    let server = match navigation {
         Navigation::Server(id) => state.servers.iter().find(|server| &server.id == id),
-        Navigation::DirectMessages => None,
+        Navigation::DirectMessages | Navigation::Favorites => None,
     };
-    if server.is_some_and(|server| server.community) && state.discord_online {
+    // Browse Channels browses the open server.
+    if server.is_some_and(|server| server.community)
+        && state.discord_online
+        && *navigation == state.navigation
+    {
         rows.push(SideRow::Browse {
             open: state.browse.is_some(),
         });
+    }
+    // A Discord server's voice channels this account doesn't follow list
+    // after the categories, as in Discord's client: all of them while that
+    // section is open, else only those with people in them. One it leaves
+    // out that's open or mentions this account stays in its category,
+    // where Discord's client suggests it at the top.
+    let voice_open = !query.is_empty()
+        || server.is_some_and(|server| {
+            collapsed
+                .get(&server.id)
+                .is_some_and(|shown| shown.contains(VOICE_SHOWN))
+        });
+    let unfollowed: Vec<&ChatRoom> = state
+        .unfollowed_voice(navigation)
+        .filter(|room| room.name.to_lowercase().contains(&query))
+        .collect();
+    let voice_section: Vec<&ChatRoom> = unfollowed
+        .iter()
+        .copied()
+        .filter(|room| voice_open || !room.people.is_empty())
+        .collect();
+    if !voice_section.is_empty() {
+        let moved: HashSet<&str> = voice_section.iter().map(|room| room.id.as_str()).collect();
+        listed.retain(|room| !moved.contains(room.id.as_str()));
     }
     // A Discord server's pinned channels come first, each with its
     // threads, under a heading of their own, and leave their categories.
@@ -357,6 +491,7 @@ pub fn sidebar(
     let (mut listed_text, mut listed_voice) = (false, false);
     // Whether the category the rows now come under is folded.
     let mut under_fold = false;
+    let mut previous_parent = None;
     for (index, room) in listed.iter().enumerate() {
         if !direct && index == 0 && in_pinned > 0 {
             rows.push(SideRow::Pinned);
@@ -416,105 +551,17 @@ pub fn sidebar(
         {
             continue;
         }
-        let status = if room.direct && room.network == Network::Discord {
-            if room.person.is_none() {
-                Status::words(format!("{} members", room.members))
-            } else {
-                Status::of(room.activity.as_deref())
-            }
-        } else {
-            Status::default()
-        };
-        rows.push(SideRow::Room(Box::new(Room {
-            id: room.id.clone(),
-            name: room.name.clone(),
-            icon: room_icon(room),
-            selected,
-            unread,
-            badge: count_badge(
-                room.mentions
-                    + posts
-                        .get(room.id.as_str())
-                        .filter(|_| room.forum)
-                        .map_or(0, |&(_, mentions)| mentions),
-            ),
-            posts: posts
-                .get(room.id.as_str())
-                .filter(|_| room.forum)
-                .map_or_else(String::new, |&(unread, _)| count_badge(unread)),
-            muted: room.muted && !room.voice,
-            locked: room.locked || room.join_locked,
-            voice: room.voice,
-            direct: room.direct,
-            avatar: room.avatar.clone(),
-            // Discord sends the presence of friends and of those sharing a
-            // server; anyone else in a one-to-one DM shows offline.
-            presence: if room.person.is_some() && room.network == Network::Discord {
-                room.presence.or(Some(Presence::Offline))
-            } else {
-                room.presence
-            },
-            status,
-            decoration: cosmetics
-                .decoration(room.decoration.as_deref())
-                .map(Arc::from),
-            nameplate: room
-                .nameplate
-                .as_ref()
-                .filter(|_| !state.hide_nameplates && room.direct)
-                .map(|plate| {
-                    let palette = plate.colors.map(|colors| colors[usize::from(!dark)]);
-                    (plate.picture.clone(), palette)
-                }),
-            style: room
-                .direct
-                .then(|| {
-                    crate::looks::name_look(
-                        cosmetics.style(room.style.as_deref()),
-                        &room.name,
-                        false,
-                        dark,
-                    )
-                })
-                .flatten(),
-            tag: cosmetics
-                .tag(room.tag.as_ref())
-                .map(|tag| (tag.text.clone(), tag.badge.clone())),
-            official: room.official,
-            wave: (room.direct && room.empty && !room.request)
-                .then(|| room.person.clone())
-                .flatten(),
-            voice_spot: room
-                .person
-                .as_deref()
-                .filter(|_| room.network == Network::Discord)
-                .and_then(|person| spots.get(person))
-                .map(|(room, channel, server)| {
-                    (
-                        (*room).to_owned(),
-                        (*channel).to_owned(),
-                        (*server).to_owned(),
-                    )
-                }),
-            call: room.direct && !room.people.is_empty(),
-            pinned: room.direct && state.pinned.contains(&room.id),
-            thread: room.parent.is_some(),
-            thread_continues: false,
-            people: if room.voice && !room.direct {
-                room.people.clone()
-            } else {
-                Vec::new()
-            },
-            started: room.voice_started.filter(|_| room.voice && !room.direct),
-            chat: !room.direct && room.voice_chat(),
-            close: (room.direct && room.network == Network::Discord).then_some(
-                if room.person.is_some() {
-                    "Close DM"
-                } else {
-                    "Leave Group"
-                },
-            ),
-        })));
+        // Join consecutive visible rows only when they belong to the same tree.
+        if let Some(parent) = room.parent.as_deref()
+            && let Some(SideRow::Room(previous)) = rows.last_mut()
+        {
+            previous.thread_continues = previous_parent == Some(parent);
+            previous.has_threads = previous.id == parent;
+        }
+        previous_parent = room.parent.as_deref();
+        rows.push(SideRow::Room(Box::new(room_row(
+            state, room, dark, &posts, &spots,
+        ))));
     }
     if !direct && query.is_empty() {
         rows.extend(
@@ -524,22 +571,48 @@ pub fn sidebar(
                 .map(empty_heading),
         );
     }
-    // A channel's threads follow it, so a thread's line runs on to the next
-    // row when that's a thread too.
-    for index in 1..rows.len() {
-        let next_is_thread = matches!(&rows[index], SideRow::Room(room) if room.thread);
-        if let SideRow::Room(room) = &mut rows[index - 1]
-            && room.thread
-            && next_is_thread
-        {
-            room.thread_continues = true;
+    if !unfollowed.is_empty() {
+        // Open, each channel under its category's name; folded, "ACTIVE
+        // NOW" over the busy ones alone.
+        fn heading(room: &ChatRoom, open: bool) -> Option<&str> {
+            room.category_id
+                .as_deref()
+                .filter(|_| open && !room.category.is_empty())
+        }
+        if let Some(first) = voice_section.first() {
+            rows.push(SideRow::VoiceStart {
+                active: !voice_open,
+                gap: voice_open && heading(first, voice_open).is_none(),
+            });
+        }
+        let mut under = None;
+        for room in voice_section {
+            let this = heading(room, voice_open);
+            if let Some(id) = this
+                && this != under
+            {
+                rows.push(SideRow::VoiceCategory {
+                    name: room.category.clone(),
+                    id: id.to_owned(),
+                });
+            }
+            under = this;
+            rows.push(SideRow::Room(Box::new(room_row(
+                state, room, dark, &posts, &spots,
+            ))));
+        }
+        // A search shows them all, with no button to fold them.
+        if query.is_empty() {
+            rows.push(SideRow::VoiceToggle { open: voice_open });
         }
     }
-    if !rows
-        .iter()
-        .any(|row| matches!(row, SideRow::Room(_) | SideRow::Heading { .. }))
-    {
-        let empty = if state.scoped_rooms().next().is_some() {
+    if !rows.iter().any(|row| {
+        matches!(
+            row,
+            SideRow::Room(_) | SideRow::Heading { .. } | SideRow::VoiceToggle { .. }
+        )
+    }) {
+        let empty = if state.rooms_in(navigation).next().is_some() {
             "No matching conversations."
         } else if direct {
             "No direct messages yet. Existing DMs appear here after syncing."
@@ -547,6 +620,271 @@ pub fn sidebar(
             "No channels in this server that you can see."
         };
         rows.push(SideRow::Empty(empty));
+    }
+    rows
+}
+
+fn room_row(
+    state: &AppState,
+    room: &ChatRoom,
+    dark: bool,
+    posts: &HashMap<&str, (u64, u64)>,
+    spots: &HashMap<&str, (&str, &str, &str)>,
+) -> Room {
+    let cosmetics = state.cosmetics;
+    let selected = state.selected.as_ref() == Some(&room.id);
+    let unread = room.unread > 0;
+    let mentions = room.mentions
+        + posts
+            .get(room.id.as_str())
+            .filter(|_| room.forum)
+            .map_or(0, |&(_, mentions)| mentions);
+    let status = if room.direct && room.network == Network::Discord {
+        if room.person.is_none() {
+            Status::words(format!("{} members", room.members))
+        } else {
+            Status::activity(&room.activities, room.activity.as_deref())
+        }
+    } else {
+        Status::default()
+    };
+    Room {
+        id: room.id.clone(),
+        name: room.name.clone(),
+        icon: room_icon(room),
+        selected,
+        unread,
+        badge: count_badge(mentions),
+        mentions,
+        posts: posts
+            .get(room.id.as_str())
+            .filter(|_| room.forum)
+            .map_or_else(String::new, |&(unread, _)| count_badge(unread)),
+        muted: room.muted && !room.voice,
+        locked: room.locked || room.join_locked,
+        voice: room.voice,
+        // As Discord's client: not on the open channel, nor where this
+        // account may not connect.
+        voice_limit: room
+            .voice_limit
+            .filter(|_| !selected && !room.locked && !room.join_locked),
+        direct: room.direct,
+        avatar: room.avatar.clone(),
+        group_icon: room_group_icon(room),
+        // Discord sends the presence of friends and of those sharing a
+        // server; anyone else in a one-to-one DM shows offline.
+        presence: if room.person.is_some() && room.network == Network::Discord {
+            room.presence.or(Some(Presence::Offline))
+        } else {
+            room.presence
+        },
+        status,
+        decoration: cosmetics
+            .decoration(room.decoration.as_deref())
+            .map(Arc::from),
+        nameplate: room
+            .nameplate
+            .as_ref()
+            .filter(|_| !state.hide_nameplates && room.direct)
+            .map(|plate| {
+                let palette = plate.colors.map(|colors| colors[usize::from(!dark)]);
+                (plate.picture.clone(), palette)
+            }),
+        style: room
+            .direct
+            .then(|| {
+                crate::looks::name_look(
+                    cosmetics.style(room.style.as_deref()),
+                    &room.name,
+                    false,
+                    dark,
+                )
+            })
+            .flatten(),
+        tag: cosmetics
+            .tag(room.tag.as_ref())
+            .map(|tag| (tag.text.clone(), tag.badge.clone())),
+        official: room.official,
+        wave: (room.direct && room.empty && !room.request)
+            .then(|| room.person.clone())
+            .flatten(),
+        voice_spot: room
+            .person
+            .as_deref()
+            .filter(|_| room.network == Network::Discord)
+            .and_then(|person| spots.get(person))
+            .map(|(room, channel, server)| {
+                (
+                    (*room).to_owned(),
+                    (*channel).to_owned(),
+                    (*server).to_owned(),
+                )
+            }),
+        call: room.direct && !room.people.is_empty(),
+        pinned: room.direct && state.pinned.contains(&room.id),
+        typing: room.direct && state.typing_dms.contains(&room.id),
+        thread: room.parent.is_some(),
+        thread_continues: false,
+        has_threads: false,
+        people: if room.voice && !room.direct {
+            // The channel this account is connected to lists the call's
+            // participants while the server lists no one there yet, as
+            // Slint's (the preview's "You").
+            if room.people.is_empty()
+                && state.voice.active()
+                && state.voice.room.as_deref() == Some(room.id.as_str())
+            {
+                state
+                    .voice
+                    .participants
+                    .iter()
+                    .map(|person| yapfast_core::chat::VoicePerson {
+                        id: person.person.clone(),
+                        name: person.user.clone(),
+                        avatar: person.avatar.clone(),
+                        muted: person.muted,
+                        deafened: person.deafened,
+                        server_muted: person.server_muted,
+                        speaking_blocked: person.speaking_blocked,
+                        server_deafened: person.server_deafened,
+                        streaming: person.streaming,
+                        video: person.video.is_some(),
+                        elsewhere: false,
+                        ..Default::default()
+                    })
+                    .collect()
+            } else {
+                room.people.clone()
+            }
+        } else {
+            Vec::new()
+        },
+        started: room.voice_started.filter(|_| room.voice && !room.direct),
+        chat: !room.direct && room.voice_chat(),
+        close: (room.direct && room.network == Network::Discord).then_some(
+            if room.person.is_some() {
+                "Close DM"
+            } else {
+                "Leave Group"
+            },
+        ),
+    }
+}
+fn favorite_rows(
+    state: &AppState,
+    folded: Option<&BTreeSet<String>>,
+    filter: &str,
+    dark: bool,
+) -> Vec<SideRow> {
+    let query = filter.to_lowercase();
+    let references: HashSet<&str> = state
+        .channel_favorites
+        .iter()
+        .filter(|entry| entry.reference)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    let mut rooms: HashMap<&str, &ChatRoom> = HashMap::new();
+    let mut posts = HashMap::new();
+    for room in &state.rooms {
+        if let Some((_, id)) = discord::parse_room(&room.id)
+            && references.contains(id)
+        {
+            rooms.insert(id, room.as_ref());
+        }
+        if let Some(parent) = room.parent.as_deref()
+            && discord::parse_room(parent).is_some_and(|(_, id)| references.contains(id))
+            && (room.unread > 0 || room.mentions > 0)
+        {
+            let counts = posts.entry(parent).or_insert((0_u64, 0_u64));
+            counts.0 += u64::from(room.unread > 0);
+            counts.1 += room.mentions;
+        }
+    }
+    let spots = crate::people::voice_spots(state);
+    let categories: BTreeSet<&str> = state
+        .channel_favorites
+        .iter()
+        .filter(|entry| entry.category)
+        .map(|entry| entry.id.as_str())
+        .collect();
+    // As Discord's client lists them: the channels in no category first, then
+    // each category in its order; in each, voice channels after the rest.
+    let mut children: HashMap<&str, Vec<_>> = HashMap::new();
+    let mut roots = Vec::new();
+    let mut headings = Vec::new();
+    for entry in &state.channel_favorites {
+        if entry.category {
+            headings.push(entry);
+        } else if entry.reference && categories.contains(entry.parent.as_str()) {
+            children
+                .entry(entry.parent.as_str())
+                .or_default()
+                .push(entry);
+        } else {
+            roots.push(entry);
+        }
+    }
+    let voice = |entry: &yapfast_core::application::ChannelFavorite| {
+        rooms
+            .get(entry.id.as_str())
+            .is_some_and(|room| room.voice && !room.direct)
+    };
+    roots.sort_by_key(|entry| (voice(entry), entry.position, &entry.id));
+    headings.sort_by_key(|entry| (entry.position, &entry.id));
+    for group in children.values_mut() {
+        group.sort_by_key(|entry| (voice(entry), entry.position, &entry.id));
+    }
+    let make_row = |entry: &yapfast_core::application::ChannelFavorite, collapsed: bool| {
+        if !entry.reference {
+            return None;
+        }
+        let room = rooms
+            .get(entry.id.as_str())
+            .copied()
+            .filter(|room| !room.locked && !room.request)?;
+        // Discord's client names a one-to-one DM by its person, whatever
+        // its nickname in Favorites.
+        let name = if entry.name.is_empty() || (room.direct && room.person.is_some()) {
+            &room.name
+        } else {
+            &entry.name
+        };
+        if !name.to_lowercase().contains(&query) {
+            return None;
+        }
+        if collapsed
+            && state.selected.as_ref() != Some(&room.id)
+            && room.unread == 0
+            && room.people.is_empty()
+        {
+            return None;
+        }
+        let mut row = room_row(state, room, dark, &posts, &spots);
+        row.name.clone_from(name);
+        row.close = None;
+        Some(SideRow::Room(Box::new(row)))
+    };
+    let mut rows: Vec<SideRow> = roots
+        .into_iter()
+        .filter_map(|entry| make_row(entry, false))
+        .collect();
+    for entry in headings {
+        // Local toggles override the saved fold without rewriting categories.
+        let collapsed = query.is_empty()
+            && (entry.collapsed ^ folded.is_some_and(|set| set.contains(&entry.id)));
+        rows.push(SideRow::Heading {
+            name: entry.name.clone(),
+            fold: entry.id.clone(),
+            collapsed,
+        });
+        if let Some(group) = children.get(entry.id.as_str()) {
+            rows.extend(group.iter().filter_map(|entry| make_row(entry, collapsed)));
+        }
+    }
+    if rows.is_empty() {
+        rows.push(SideRow::Empty(
+            "No Favorites yet. Right-click a Discord channel or DM to add one.",
+        ));
     }
     rows
 }

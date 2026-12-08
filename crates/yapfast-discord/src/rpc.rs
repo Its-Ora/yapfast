@@ -1,23 +1,20 @@
-//! Linux Discord RPC over IPC, for games and tools using discord-rpc/arRPC.
+//! Discord RPC over local IPC, for games and tools using discord-rpc/arRPC.
 //! Protocol: https://docs.discord.food/topics/rpc#ipc-transport.
 //! Only local Rich Presence is exposed; account/voice control needs OAuth2
 //! and is deliberately unsupported here.
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::{File, Metadata},
-    io,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, watch},
     task::JoinSet,
 };
@@ -27,12 +24,25 @@ use crate::{
     service::{Snapshot, Status},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "rpc/linux.rs"]
+mod transport;
+#[cfg(windows)]
+#[path = "rpc/windows.rs"]
+mod transport;
+use transport::{Socket, Stream, runtime_directory};
+
 const MAX_PACKET: usize = 64 * 1024;
 /// The most image addresses a client's images are kept for: a music player
 /// shows a new cover with each song.
 const KEPT_IMAGES: usize = 32;
 const MAX_CLIENTS: usize = 16;
 const WAIT: Duration = Duration::from_secs(15);
+
+enum Update {
+    Activity(Option<Arc<Value>>),
+    Images(Arc<Value>),
+}
 
 pub(crate) fn start(
     api: Arc<Api>,
@@ -46,14 +56,19 @@ pub(crate) fn start(
         let disabled = std::env::var_os("YAPFAST_DISCORD_RPC").is_some_and(|v| v == "0")
             || (crate::client::test_server().is_some() && directory.is_none());
         if !disabled {
-            match Socket::bind(&directory.unwrap_or_else(runtime_directory)).await {
+            let directory = directory.unwrap_or_else(runtime_directory);
+            match Socket::bind(&directory).await {
                 Ok(socket) => {
                     tracing::info!(path = %socket.path.display(), "Discord RPC listening");
                     serve(socket, api, snapshots, &activity).await;
                     activity.send_replace(None);
                     return;
                 }
-                Err(error) => tracing::warn!(%error, "Discord RPC unavailable"),
+                Err(error) => tracing::warn!(
+                    directory = %directory.display(),
+                    error = %format_args!("{error:#}"),
+                    "Discord RPC could not bind"
+                ),
             }
         }
         // Keep the sender alive without work until the service drops its
@@ -63,112 +78,8 @@ pub(crate) fn start(
     receiver
 }
 
-fn runtime_directory() -> PathBuf {
-    ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .find(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
-/// The lock coordinates Yapfast processes; probing the socket also respects
-/// Discord and other RPC servers, which do not take our lock.
-struct Socket {
-    listener: UnixListener,
-    path: PathBuf,
-    identity: Metadata,
-    _lock: File,
-}
-
-impl Socket {
-    async fn bind(directory: &Path) -> Result<Self> {
-        let uid = std::fs::metadata("/proc/self")?.uid();
-        for slot in 0..10 {
-            let path = directory.join(format!("discord-ipc-{slot}"));
-            let lock_path = directory.join(format!("yapfast-discord-ipc-{slot}.lock"));
-            use std::os::unix::fs::OpenOptionsExt;
-            let lock = match File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&lock_path)
-            {
-                Ok(lock) => lock,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    // A replaced lock must neither follow a symlink nor
-                    // block opening a FIFO.
-                    let Ok(lock) = File::options()
-                        .write(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                        .open(&lock_path)
-                    else {
-                        continue;
-                    };
-                    let metadata = lock.metadata()?;
-                    let link = std::fs::symlink_metadata(&lock_path)?;
-                    if !link.is_file() || metadata.uid() != uid || !same_file(&metadata, &link) {
-                        continue;
-                    }
-                    lock
-                }
-                Err(_) => continue,
-            };
-            if lock.try_lock().is_err() {
-                continue;
-            }
-            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-                if !metadata.file_type().is_socket() || metadata.uid() != uid {
-                    continue;
-                }
-                // A live server with a full backlog must not block a Tokio
-                // worker while we look for a free slot.
-                match tokio::time::timeout(Duration::from_millis(100), UnixStream::connect(&path))
-                    .await
-                {
-                    Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                        if !std::fs::symlink_metadata(&path)
-                            .is_ok_and(|now| same_file(&metadata, &now))
-                        {
-                            continue;
-                        }
-                        std::fs::remove_file(&path)?;
-                    }
-                    _ => continue,
-                }
-            }
-            let Ok(listener) = UnixListener::bind(&path) else {
-                continue;
-            };
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            let identity = std::fs::symlink_metadata(&path)?;
-            return Ok(Self {
-                listener,
-                path,
-                identity,
-                _lock: lock,
-            });
-        }
-        bail!("no free Discord IPC socket in {}", directory.display())
-    }
-}
-
-fn same_file(left: &Metadata, right: &Metadata) -> bool {
-    left.ino() == right.ino() && left.dev() == right.dev()
-}
-
-impl Drop for Socket {
-    fn drop(&mut self) {
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|now| same_file(&self.identity, &now)) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-        // Leave the lock inode in place: unlinking a locked file would let
-        // another process create a second independent lock for the same slot.
-    }
-}
-
 async fn serve(
-    socket: Socket,
+    mut socket: Socket,
     api: Arc<Api>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     activity: &watch::Sender<Option<Arc<Value>>>,
@@ -182,15 +93,13 @@ async fn serve(
         let removed = tokio::select! {
             biased;
             () = activity.closed() => break,
-            accepted = socket.listener.accept(), if clients.len() < MAX_CLIENTS => {
-                let Ok((stream, _)) = accepted else {
+            Some(done) = clients.join_next(), if !clients.is_empty() => done.ok(),
+            accepted = socket.accept(), if clients.len() < MAX_CLIENTS => {
+                let Ok(stream) = accepted else {
                     // Out of descriptors, say: wait rather than end RPC for good.
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 };
-                if !stream.peer_cred().is_ok_and(|peer| peer.uid() == socket.identity.uid()) {
-                    continue;
-                }
                 next += 1;
                 let id = next;
                 connected.insert(id);
@@ -205,19 +114,27 @@ async fn serve(
                 });
                 continue;
             }
-            Some((id, value)) = incoming.recv() => {
+            Some((id, update)) = incoming.recv() => {
                 // A client may finish between polling this queue and polling
                 // JoinSet. Its queued final update must not resurrect a game.
                 if !connected.contains(&id) {
                     continue;
                 }
-                active.retain(|(other, _)| *other != id);
-                if let Some(value) = value {
-                    active.push((id, value));
+                match update {
+                    Update::Activity(value) => {
+                        active.retain(|(other, _)| *other != id);
+                        if let Some(value) = value {
+                            active.push((id, value));
+                        }
+                    }
+                    Update::Images(value) => {
+                        if let Some((_, previous)) = active.iter_mut().find(|(other, _)| *other == id) {
+                            *previous = value;
+                        }
+                    }
                 }
                 None
             }
-            Some(done) = clients.join_next(), if !clients.is_empty() => done.ok(),
         };
         if let Some(id) = removed {
             connected.remove(&id);
@@ -233,43 +150,79 @@ async fn serve(
             }
         });
     }
-    // Dropping JoinSet aborts clients, and Socket removes only our own inode.
+    // Dropping JoinSet aborts clients; Socket releases the listener.
 }
 
-async fn read(stream: &mut UnixStream) -> Result<(u32, Vec<u8>)> {
-    let opcode = stream.read_u32_le().await?;
-    let size = stream.read_u32_le().await? as usize;
-    ensure!(size <= MAX_PACKET, "RPC packet too large");
-    let mut payload = vec![0; size];
-    stream.read_exact(&mut payload).await?;
-    Ok((opcode, payload))
+/// Keeps partial framing across select! cancellations while an HTTP lookup
+/// finishes. No extra reader task or polling timer per connected app.
+#[derive(Default)]
+struct Packets {
+    header: [u8; 8],
+    header_read: usize,
+    payload: Vec<u8>,
+    payload_read: usize,
 }
 
-async fn write(stream: &mut UnixStream, opcode: u32, payload: &[u8]) -> Result<()> {
-    tokio::time::timeout(WAIT, async {
-        stream.write_u32_le(opcode).await?;
-        stream.write_u32_le(payload.len() as u32).await?;
-        stream.write_all(payload).await
-    })
-    .await??;
+impl Packets {
+    async fn read(&mut self, stream: &mut (impl AsyncRead + Unpin)) -> Result<(u32, Vec<u8>)> {
+        while self.header_read < self.header.len() {
+            let read = stream.read(&mut self.header[self.header_read..]).await?;
+            ensure!(read > 0, "RPC client disconnected");
+            self.header_read += read;
+        }
+        let opcode = u32::from_le_bytes(self.header[..4].try_into()?);
+        let size = u32::from_le_bytes(self.header[4..].try_into()?) as usize;
+        ensure!(size <= MAX_PACKET, "RPC packet too large");
+        self.payload.resize(size, 0);
+        while self.payload_read < size {
+            let read = stream.read(&mut self.payload[self.payload_read..]).await?;
+            ensure!(read > 0, "RPC client disconnected");
+            self.payload_read += read;
+        }
+        self.header_read = 0;
+        self.payload_read = 0;
+        Ok((opcode, std::mem::take(&mut self.payload)))
+    }
+}
+
+#[cfg(test)]
+async fn read(stream: &mut (impl AsyncRead + Unpin)) -> Result<(u32, Vec<u8>)> {
+    Packets::default().read(stream).await
+}
+
+async fn write(stream: &mut (impl AsyncWrite + Unpin), opcode: u32, payload: &[u8]) -> Result<()> {
+    let mut frame = Vec::with_capacity(8 + payload.len());
+    frame.extend_from_slice(&opcode.to_le_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    tokio::time::timeout(WAIT, stream.write_all(&frame)).await??;
     Ok(())
 }
 
-async fn send(stream: &mut UnixStream, value: Value) -> Result<()> {
-    write(stream, 1, &serde_json::to_vec(&value)?).await
+async fn send(stream: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()> {
+    // Some Windows clients parse each pipe read as a complete frame.
+    let mut frame = vec![0; 8];
+    serde_json::to_writer(&mut frame, &value)?;
+    let payload_len = (frame.len() - 8) as u32;
+    frame[..4].copy_from_slice(&1u32.to_le_bytes());
+    frame[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    tokio::time::timeout(WAIT, stream.write_all(&frame)).await??;
+    Ok(())
 }
 
 async fn connection(
-    mut stream: UnixStream,
+    mut stream: Stream,
     api: Arc<Api>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
-    updates: mpsc::Sender<(u64, Option<Arc<Value>>)>,
+    updates: mpsc::Sender<(u64, Update)>,
     id: u64,
 ) -> Result<()> {
-    let (opcode, payload) = tokio::time::timeout(WAIT, read(&mut stream)).await??;
+    let mut packets = Packets::default();
+    let (opcode, payload) = tokio::time::timeout(WAIT, packets.read(&mut stream)).await??;
     let handshake: Value = serde_json::from_slice(&payload)?;
     let client = handshake["client_id"].as_str().unwrap_or_default();
-    if opcode != 0 || handshake["v"] != 1 || !snowflake(client) {
+    let version = &handshake["v"];
+    if opcode != 0 || (version != 1 && version != "1") || !snowflake(client) {
         write(
             &mut stream,
             2,
@@ -306,90 +259,169 @@ async fn connection(
         "data":{"v":1,"config":{"cdn_host":"cdn.discordapp.com","api_endpoint":"//discord.com/api","environment":"production"},"user":user}})).await?;
     let mut assets = None;
     let mut images = Assets::new();
+    let (mut input, mut output) = tokio::io::split(stream);
+    let mut loading: Option<BoxFuture<'_, LoadedImages>> = None;
     loop {
-        let (opcode, payload) = read(&mut stream).await?;
+        let (opcode, payload) = tokio::select! {
+            received = packets.read(&mut input) => received?,
+            Some(LoadedImages { base, pictures, named, external }) = async {
+                Some(loading.as_mut()?.as_mut().await)
+            }, if loading.is_some() => {
+                loading = None;
+                if let Some(named) = named {
+                    assets = Some(named);
+                }
+                if let Some(external) = external {
+                    remember_images(&mut images, external, &pictures);
+                }
+                let resolved = normalize_images(&pictures, assets.as_ref(), &images)?;
+                if let Some(resolved) = resolved.filter(|resolved| base.get("assets") != Some(resolved)) {
+                    let mut value = Arc::unwrap_or_clone(base);
+                    value["assets"] = resolved;
+                    updates.send((id, Update::Images(Arc::new(value)))).await?;
+                }
+                continue;
+            }
+        };
         match opcode {
             2 => return Ok(()),
             3 => {
-                write(&mut stream, 4, &payload).await?;
+                write(&mut output, 4, &payload).await?;
                 continue;
             }
             4 => continue,
             1 => {}
             _ => bail!("invalid RPC opcode"),
         }
-        let packet: Value = serde_json::from_slice(&payload)?;
+        let mut packet: Value = serde_json::from_slice(&payload)?;
         drop(payload);
         let cmd = packet["cmd"].as_str().unwrap_or_default();
         let nonce = &packet["nonce"];
         if cmd != "SET_ACTIVITY" {
             send(
-                &mut stream,
+                &mut output,
                 json!({"cmd":cmd,"nonce":nonce,"evt":"ERROR",
                 "data":{"code":4002,"message":"Only SET_ACTIVITY is supported"}}),
             )
             .await?;
             continue;
         }
-        let result = async {
+        let result = (|| {
             let args = &packet["args"];
             ensure!(
                 args["pid"].as_u64().is_some_and(|pid| pid > 0),
                 "pid must be a positive integer"
             );
-            ensure!(
-                args.get("activity").is_some(),
-                "activity is required (null clears it)"
-            );
-            if args["activity"].is_null() {
+            let activity = args
+                .get("activity")
+                .context("activity is required (null clears it)")?;
+            if activity.is_null() {
                 return Ok(None);
             }
-            let pictures = &args["activity"]["assets"];
-            let (addresses, keys): (Vec<&str>, Vec<&str>) = ["large_image", "small_image"]
-                .iter()
-                .filter_map(|key| pictures[key].as_str())
-                .partition(|image| web_address(image, 512));
-            let addresses: Vec<&str> = addresses
-                .into_iter()
-                .filter(|address| !images.contains_key(*address))
-                .collect();
-            if assets.is_none() && !keys.is_empty() {
-                let response = tokio::time::timeout(WAIT, api.rpc_assets(&client)).await??;
-                assets = Some(asset_lookup(&response)?);
-            }
-            if !addresses.is_empty() {
-                // As the desktop client does, Discord's media proxy takes them.
-                let response =
-                    tokio::time::timeout(WAIT, api.rpc_external_assets(&client, &addresses))
-                        .await??;
-                if images.len() + addresses.len() > KEPT_IMAGES {
-                    images.clear();
-                }
-                images.extend(external_lookup(&response)?);
-            }
-            normalize(&args["activity"], &client, &name, assets.as_ref(), &images)
+            normalize(activity, &client, &name, assets.as_ref(), &images)
                 .map(|value| Some(Arc::new(value)))
-        }
-        .await;
+        })();
         match result {
             Ok(value) => {
-                // Bound queued updates even when games publish very frequently.
-                updates.send((id, value.clone())).await?;
+                // Dropping the old future cancels its HTTP work and discards any late result.
+                loading = None;
+                updates.send((id, Update::Activity(value.clone()))).await?;
                 send(
-                    &mut stream,
+                    &mut output,
                     json!({"cmd":cmd,"nonce":nonce,"evt":null,"data":value}),
                 )
                 .await?;
+                if let Some(base) = value {
+                    let pictures = packet["args"]["activity"]["assets"].take();
+                    let (named, addresses) = missing_images(&pictures, assets.as_ref(), &images);
+                    if named || !addresses.is_empty() {
+                        loading = Some(Box::pin(load_images(
+                            &api, &client, base, pictures, named, addresses,
+                        )));
+                    }
+                }
             }
             Err(error) => {
                 send(
-                    &mut stream,
+                    &mut output,
                     json!({"cmd":cmd,"nonce":nonce,"evt":"ERROR",
                     "data":{"code":4000,"message":error.to_string()}}),
                 )
                 .await?;
             }
         }
+    }
+}
+
+fn missing_images(
+    pictures: &Value,
+    assets: Option<&Assets>,
+    images: &Assets,
+) -> (bool, Vec<String>) {
+    let mut named = false;
+    let mut addresses = Vec::new();
+    for image in ["large_image", "small_image"]
+        .iter()
+        .filter_map(|key| pictures[key].as_str())
+        .filter(|image| !image.is_empty())
+    {
+        if web_address(image, usize::MAX) {
+            if image.len() <= 512
+                && !images.contains_key(image)
+                && !addresses.iter().any(|url| url == image)
+            {
+                addresses.push(image.to_owned());
+            }
+        } else {
+            named |= assets.is_none() && !snowflake(image);
+        }
+    }
+    (named, addresses)
+}
+
+struct LoadedImages {
+    base: Arc<Value>,
+    pictures: Value,
+    named: Option<Assets>,
+    external: Option<Assets>,
+}
+
+async fn load_images(
+    api: &Api,
+    client: &str,
+    base: Arc<Value>,
+    pictures: Value,
+    named: bool,
+    addresses: Vec<String>,
+) -> LoadedImages {
+    let application = async {
+        if !named {
+            return Ok(None);
+        }
+        let response = tokio::time::timeout(WAIT, api.rpc_assets(client)).await??;
+        asset_lookup(&response).map(Some)
+    };
+    let external = async {
+        if addresses.is_empty() {
+            return Ok(None);
+        }
+        let addresses: Vec<_> = addresses.iter().map(String::as_str).collect();
+        let response =
+            tokio::time::timeout(WAIT, api.rpc_external_assets(client, &addresses)).await??;
+        external_lookup(&response).map(Some)
+    };
+    let (application, external) = tokio::join!(application, external);
+    let log_failure = |result: Result<Option<Assets>>| {
+        result
+            .inspect_err(|error| tracing::debug!(%error, "Discord RPC images unavailable"))
+            .ok()
+            .flatten()
+    };
+    LoadedImages {
+        base,
+        pictures,
+        named: log_failure(application),
+        external: log_failure(external),
     }
 }
 
@@ -401,6 +433,19 @@ fn snowflake(value: &str) -> bool {
 }
 
 type Assets = HashMap<String, String>;
+
+/// Evict older covers without evicting a cached image this very activity
+/// still uses, such as the artist badge beside a new album cover.
+fn remember_images(images: &mut Assets, new: Assets, pictures: &Value) {
+    if images.len() + new.len() > KEPT_IMAGES {
+        images.retain(|url, _| {
+            ["large_image", "small_image"]
+                .iter()
+                .any(|key| pictures[key].as_str() == Some(url))
+        });
+    }
+    images.extend(new);
+}
 
 fn web_address(text: &str, longest: usize) -> bool {
     text.len() <= longest && (text.starts_with("https://") || text.starts_with("http://"))
@@ -435,13 +480,46 @@ fn asset_lookup(response: &Value) -> Result<Assets> {
         .collect())
 }
 
+fn normalize_images(
+    images: &Value,
+    assets: Option<&Assets>,
+    addresses: &Assets,
+) -> Result<Option<Value>> {
+    ensure!(images.is_object(), "invalid assets");
+    let mut converted = serde_json::Map::new();
+    for (image_key, text_key) in [("large_image", "large_text"), ("small_image", "small_text")] {
+        if let Some(value) = images.get(image_key).filter(|v| !v.is_null()) {
+            let text = value.as_str().context("asset must be text")?;
+            let resolved = if web_address(text, usize::MAX) {
+                addresses.get(text).map(String::as_str)
+            } else if !text.is_empty() {
+                assets
+                    .and_then(|lookup| lookup.get(text))
+                    .map(String::as_str)
+                    .or_else(|| snowflake(text).then_some(text))
+            } else {
+                None
+            };
+            if let Some(resolved) = resolved {
+                converted.insert(image_key.into(), json!(resolved));
+            }
+        }
+        // As Discord's client does, an unresolved image keeps its hover text.
+        if let Some(hover) = images.get(text_key).filter(|v| !v.is_null()) {
+            let hover = hover.as_str().context("asset must be text")?;
+            converted.insert(text_key.into(), json!(hover));
+        }
+    }
+    Ok((!converted.is_empty()).then_some(Value::Object(converted)))
+}
+
 /// RPC uses seconds for timestamps and asset names; the Gateway needs
 /// milliseconds and asset ids. Select fields so callers cannot inject a
 /// custom status, another application id, or internal gateway metadata.
 fn normalize(
     input: &Value,
     client: &str,
-    name: &str,
+    registered_name: &str,
     assets: Option<&Assets>,
     addresses: &Assets,
 ) -> Result<Value> {
@@ -451,6 +529,15 @@ fn normalize(
         Some(value) => value.as_u64().context("invalid activity type")?,
     };
     ensure!(matches!(kind, 0 | 2 | 3 | 5), "unsupported activity type");
+    // As Discord's client does: the game's own name, else the registered
+    // one; a name that isn't 1 to 128 characters is refused.
+    let name = match input.get("name").filter(|v| !v.is_null()) {
+        None => registered_name,
+        Some(value) => value
+            .as_str()
+            .filter(|name| !name.is_empty() && name.chars().count() <= 128)
+            .context("invalid name")?,
+    };
     let mut output = json!({"name":name,"type":kind,"application_id":client});
     for key in [
         "state",
@@ -542,30 +629,10 @@ fn normalize(
         }
         output["timestamps"] = converted;
     }
-    if let Some(images) = input.get("assets").filter(|v| !v.is_null()) {
-        ensure!(images.is_object(), "invalid assets");
-        let mut converted = json!({});
-        for key in ["large_image", "small_image", "large_text", "small_text"] {
-            if let Some(value) = images.get(key).filter(|v| !v.is_null()) {
-                let text = value.as_str().context("asset must be text")?;
-                let text = if key.ends_with("_image") && web_address(text, usize::MAX) {
-                    addresses
-                        .get(text)
-                        .map(String::as_str)
-                        .context("Discord didn't take the image's address")?
-                } else if key.ends_with("_image") {
-                    assets
-                        .and_then(|lookup| lookup.get(text))
-                        .map(String::as_str)
-                        .or_else(|| snowflake(text).then_some(text))
-                        .context("unknown application asset")?
-                } else {
-                    text
-                };
-                converted[key] = json!(text);
-            }
-        }
-        output["assets"] = converted;
+    if let Some(images) = input.get("assets").filter(|value| !value.is_null())
+        && let Some(resolved) = normalize_images(images, assets, addresses)?
+    {
+        output["assets"] = resolved;
     }
     if let Some(buttons) = input.get("buttons").filter(|v| !v.is_null()) {
         let buttons = buttons.as_array().context("buttons must be an array")?;
@@ -602,7 +669,12 @@ mod tests {
     use super::*;
     use crate::own_activity::merge;
 
+    #[cfg(target_os = "linux")]
+    use {std::os::unix::fs::PermissionsExt, tokio::net::UnixListener};
+
+    #[cfg(target_os = "linux")]
     struct Directory(PathBuf);
+    #[cfg(target_os = "linux")]
     impl Directory {
         fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -615,6 +687,7 @@ mod tests {
             Self(path)
         }
     }
+    #[cfg(target_os = "linux")]
     impl Drop for Directory {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -623,21 +696,22 @@ mod tests {
 
     #[test]
     fn converts_sdk_fields_and_uses_the_handshakes_application() {
+        let title = "Resident Evil 2: DualShock Ver.";
         let assets = asset_lookup(&json!([{"name":"cover","id":"1234"}])).unwrap();
         let shown = normalize(
-            &json!({"name":"Spoof","application_id":"999","state":"In game",
+            &json!({"name":title,"application_id":"999","state":"In game",
             "timestamps":{"start":1700000000_u64,"end":1700000123000_u64},
             "assets":{"large_image":"cover","small_image":"5678","large_text":"Hover"},
             "buttons":[{"label":"Website","url":"https://example.com"}],
             "metadata":{"injected":true},"id":"spoof"}),
             "42",
-            "Game",
+            "CheevoPresence",
             Some(&assets),
             &Assets::new(),
         )
         .unwrap();
         assert_eq!(shown["type"], 0);
-        assert_eq!(shown["name"], "Game");
+        assert_eq!(shown["name"], title);
         assert_eq!(shown["application_id"], "42");
         assert_eq!(
             shown["timestamps"],
@@ -654,6 +728,33 @@ mod tests {
     }
 
     #[test]
+    fn uses_the_games_name_or_else_the_registered_one() {
+        let registered = "Game";
+        let longest = "é".repeat(128);
+        let assets = Assets::new();
+        for (activity, expected) in [
+            (json!({}), registered),
+            (json!({"name":null}), registered),
+            (json!({"name":" "}), " "),
+            (json!({"name":"X"}), "X"),
+            (json!({"name":longest}), longest.as_str()),
+        ] {
+            let shown = normalize(&activity, "42", registered, None, &assets).unwrap();
+            assert_eq!(shown["name"], expected, "{activity}");
+        }
+        for activity in [
+            json!({"name":42}),
+            json!({"name":""}),
+            json!({"name":"é".repeat(129)}),
+        ] {
+            assert!(
+                normalize(&activity, "42", registered, None, &assets).is_err(),
+                "{activity}"
+            );
+        }
+    }
+
+    #[test]
     fn shows_images_given_by_address_through_the_media_proxy() {
         let images = external_lookup(&json!([{"url":"https://example.com/cover.png",
             "external_asset_path":"external/abc/https/example.com/cover.png"}]))
@@ -664,8 +765,72 @@ mod tests {
             shown["assets"]["large_image"],
             "mp:external/abc/https/example.com/cover.png"
         );
-        let other = json!({"assets":{"large_image":"https://example.com/other.png"}});
-        assert!(normalize(&other, "42", "Game", None, &images).is_err());
+    }
+
+    #[test]
+    fn unavailable_images_preserve_activity_and_other_assets() {
+        for image in ["unknown", "", "https://example.com/missing.png"] {
+            let activity = json!({
+                "details":"Project", "state":"Editing", "timestamps":{"start":1700000000_u64},
+                "assets":{"large_image":image,"large_text":"Missing","small_image":"42","small_text":"DAW"}
+            });
+            let shown = normalize(&activity, "11", "Game", None, &Assets::new()).unwrap();
+            assert_eq!(shown["details"], "Project");
+            assert_eq!(shown["state"], "Editing");
+            assert_eq!(shown["timestamps"]["start"], 1700000000000_u64);
+            assert_eq!(
+                shown["assets"],
+                json!({"large_text":"Missing","small_image":"42","small_text":"DAW"})
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_a_music_players_track_and_display_preference() {
+        // The wire fields used by Liner's @xhayper/discord-rpc client.
+        let shown = normalize(
+            &json!({
+                "name":"Artist", "type":2, "details":"Track", "state":"Artist",
+                "status_display_type":1,
+                "timestamps":{"start":1700000000_u64,"end":1700000180_u64},
+                "buttons":[{"label":"Listen on Liner","url":"https://link.tryliner.fun/track?id=1"}]
+            }),
+            "1561339119617974362",
+            "Liner",
+            None,
+            &Assets::new(),
+        )
+        .unwrap();
+        assert_eq!(shown["type"], 2);
+        assert_eq!(shown["name"], "Artist");
+        assert_eq!(shown["details"], "Track");
+        assert_eq!(shown["state"], "Artist");
+        assert_eq!(shown["status_display_type"], 1);
+        assert_eq!(shown["timestamps"]["end"], 1700000180000_u64);
+        assert_eq!(shown["buttons"][0], "Listen on Liner");
+    }
+
+    #[test]
+    fn rotating_covers_keeps_the_current_activities_cached_artist_image() {
+        let artist = "https://example.com/artist.png";
+        let cover = "https://example.com/new-cover.png";
+        let mut images = Assets::from([(artist.into(), "mp:artist".into())]);
+        for n in 1..KEPT_IMAGES {
+            images.insert(
+                format!("https://example.com/old-{n}.png"),
+                format!("mp:old-{n}"),
+            );
+        }
+        let activity = json!({"type":2,"assets":{"large_image":cover,"small_image":artist}});
+        remember_images(
+            &mut images,
+            Assets::from([(cover.into(), "mp:external/new-cover".into())]),
+            &activity["assets"],
+        );
+        let shown = normalize(&activity, "42", "Liner", None, &images).unwrap();
+        assert_eq!(shown["assets"]["small_image"], "mp:artist");
+        assert_eq!(shown["assets"]["large_image"], "mp:external/new-cover");
+        assert_eq!(images.len(), 2);
     }
 
     #[test]
@@ -677,7 +842,7 @@ mod tests {
             json!({"state":42}),
             json!({"details":"a".repeat(129)}),
             json!({"timestamps":{"start":-1}}),
-            json!({"assets":{"large_image":"unknown"}}),
+            json!({"assets":{"large_image":42}}),
             json!({"buttons":[{"label":"Click","url":"javascript:alert(1)"}]}),
         ] {
             assert!(
@@ -711,6 +876,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn leaves_live_sockets_alone_and_reclaims_stale_ones() {
         let directory = Directory::new();
@@ -730,6 +896,7 @@ mod tests {
         assert!(reclaimed.path.ends_with("discord-ipc-0"));
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn does_not_remove_a_replacement_or_follow_a_lock_symlink() {
         let directory = Directory::new();
@@ -749,7 +916,7 @@ mod tests {
 
     #[tokio::test]
     async fn framing_handles_partial_reads_and_rejects_oversize_before_allocating() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (mut client, mut server) = tokio::io::duplex(64);
         let writer = tokio::spawn(async move {
             for byte in [1, 0, 0, 0, 2, 0, 0, 0, b'{', b'}'] {
                 client.write_all(&[byte]).await.unwrap();
@@ -767,5 +934,134 @@ mod tests {
                 .contains("too large")
         );
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn framing_keeps_partial_headers_and_payloads_when_a_lookup_finishes() {
+        let (mut client, mut stream) = tokio::io::duplex(64);
+        let mut packets = Packets::default();
+        let frame = [1, 0, 0, 0, 4, 0, 0, 0, b't', b'e', b's', b't'];
+        for part in [&frame[..3], &frame[3..10]] {
+            client.write_all(part).await.unwrap();
+            // The HTTP side wins select! while a partial packet is buffered.
+            let reading = packets.read(&mut stream);
+            tokio::pin!(reading);
+            assert!(futures_util::poll!(&mut reading).is_pending());
+        }
+        client.write_all(&frame[10..]).await.unwrap();
+        assert_eq!(
+            packets.read(&mut stream).await.unwrap(),
+            (1, b"test".to_vec())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn newer_activity_supersedes_a_pending_image_lookup() {
+        use tokio::net::{TcpListener, UnixStream};
+
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut api = Api::anonymous().unwrap();
+        api.base = format!("http://{}", http.local_addr().unwrap());
+        let (looking_up, mut lookup_started) = watch::channel(false);
+        let (release, released) = watch::channel(false);
+        let http_worker = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = http.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let body = if request.starts_with(b"POST /applications/22/external-assets ") {
+                    // Discord holds the image lookup back, as behind a rate limit.
+                    looking_up.send_replace(true);
+                    released.clone().wait_for(|go| *go).await.unwrap();
+                    r#"[{"url":"https://example.com/cover.png","external_asset_path":"external/cover"}]"#
+                } else {
+                    r#"{"name":"Fixture"}"#
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(head.as_bytes()).await.is_ok() {
+                    let _ = stream.write_all(body.as_bytes()).await;
+                }
+            }
+        });
+        let (_snapshots, snapshots) = watch::channel(Arc::new(Snapshot {
+            status: Status::Online,
+            user_id: Some("42".into()),
+            ..Default::default()
+        }));
+        let (updates, mut published) = mpsc::channel(32);
+        let (mut app, served) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(connection(served, Arc::new(api), snapshots, updates, 1));
+
+        let handshake = serde_json::to_vec(&json!({"v":1,"client_id":"22"})).unwrap();
+        write(&mut app, 0, &handshake).await.unwrap();
+        let (_, ready) = read(&mut app).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&ready).unwrap()["evt"],
+            "READY"
+        );
+        let set = |nonce: &str, assets: Value| {
+            serde_json::to_vec(&json!({"cmd":"SET_ACTIVITY","nonce":nonce,
+                "args":{"pid":2,"activity":{"details":nonce,"assets":assets}}}))
+            .unwrap()
+        };
+        write(
+            &mut app,
+            1,
+            &set(
+                "cover",
+                json!({"large_image":"https://example.com/cover.png"}),
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            lookup_started.wait_for(|started| *started),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // These updates must be acknowledged before the old lookup is released.
+        let nonces: Vec<String> = (0..6).map(|n| format!("update-{n}")).collect();
+        for nonce in &nonces {
+            write(&mut app, 1, &set(nonce, json!({}))).await.unwrap();
+        }
+        for nonce in std::iter::once("cover").chain(nonces.iter().map(String::as_str)) {
+            let (opcode, payload) = tokio::time::timeout(Duration::from_secs(2), read(&mut app))
+                .await
+                .expect("the app gets an answer")
+                .expect("the connection stays open");
+            assert_eq!(opcode, 1);
+            let answer: Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(answer["nonce"], nonce);
+            assert!(answer["evt"].is_null(), "{answer}");
+            assert_eq!(answer["data"]["details"], nonce);
+        }
+        for nonce in std::iter::once("cover").chain(nonces.iter().map(String::as_str)) {
+            let (_, Update::Activity(Some(activity))) = published.try_recv().unwrap() else {
+                panic!("expected a text activity");
+            };
+            assert_eq!(activity["details"], nonce);
+            assert!(activity.get("assets").is_none());
+        }
+        release.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), published.recv())
+                .await
+                .is_err()
+        );
+        drop(app);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .ok();
+        http_worker.abort();
     }
 }

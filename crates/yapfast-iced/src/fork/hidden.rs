@@ -51,11 +51,17 @@ pub fn act(app: &mut App, id: &str, hide: bool) -> Task<Message> {
         app.rail.show_all = false;
     }
     crate::layout::store(app.client.root(), "hidden_rail", &app.layout.hidden_rail);
-    app.rail.items = crate::rail::rail(
+    app.rail.items = rail_items(app);
+    app.ask()
+}
+
+/// The rail's tiles as `app` shows them: its open folders, without what's
+/// hidden unless Show All is on.
+pub fn rail_items(app: &App) -> Vec<crate::rail::RailItem> {
+    crate::rail::rail_hiding(
         app.client.state(),
-        &app.layout.open_folders,
+        &crate::sidebar::tree::folders_shown(app),
         &app.layout.hidden_rail,
         app.rail.show_all,
-    );
-    app.ask()
+    )
 }

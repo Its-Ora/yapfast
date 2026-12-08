@@ -8,7 +8,10 @@ use iced::{
     Alignment, Element, Length, Padding, Task,
     widget::{Space, button, column, container, mouse_area, row, text},
 };
-use yapfast_core::application::{Action, AppState};
+use yapfast_core::{
+    application::{Action, AppState},
+    emoji::shortcode,
+};
 
 use crate::{
     app::Message,
@@ -16,7 +19,6 @@ use crate::{
     ctx::{Ctx, Cx, Focus, Request},
     dialog::dialog,
     fonts::{BOLD, MEDIUM},
-    message::emoji_shortcode,
     pictures::Icon,
     style::scrollbar,
     sync::Scroll,
@@ -276,10 +278,27 @@ impl<'a> View<'a> {
                     .width(Length::Fill),
             );
         }
+        let count_words = count.to_string();
+        let count_words = if name.is_none() {
+            self.cx.themes.label(
+                &theme.id,
+                yapfast_core::themes::chrome::Label::Reaction,
+                count_words.clone(),
+                &[("n", count_words.as_str())],
+            )
+        } else {
+            count_words
+        };
+        let count_font = self
+            .cx
+            .themes
+            .chrome(&theme.id)
+            .and_then(|chrome| chrome.font)
+            .map_or("body", yapfast_core::themes::package::Role::name);
         face = face.push(
-            text(count.to_string())
+            text(count_words)
                 .size(14)
-                .font(BOLD)
+                .font(theme.font(count_font, BOLD))
                 .color(theme.text),
         );
         let (active, hover) = (theme.active, theme.hover);
@@ -320,18 +339,23 @@ impl<'a> View<'a> {
         message: Option<&yapfast_core::chat::ChatMessage>,
         key: &str,
     ) -> Element<'a, Message> {
-        let custom = message
-            .and_then(|message| message.emoji.iter().find(|emoji| emoji.text == key))
-            .and_then(|emoji| self.cx.picture(&emoji.picture, 20, 20, false));
-        if let Some(picture) = custom {
+        let custom =
+            message.and_then(|message| message.emoji.iter().find(|emoji| emoji.text == key));
+        if let Some(playing) = custom.and_then(|emoji| {
+            self.cx
+                .playing_emoji(&emoji.picture, 20, &self.cx.pictures.players)
+        }) {
+            return playing.into();
+        }
+        if let Some(picture) =
+            custom.and_then(|emoji| self.cx.picture(&emoji.picture, 20, 20, false))
+        {
             return Pic::square(picture, 20.0).into();
         }
-        match emojis::get(key)
-            .map(emojis::Emoji::as_str)
-            .and_then(|key| self.cx.emoji_picture(key, 20))
+        match yapfast_core::emoji::unicode_glyph(key).and_then(|key| self.cx.emoji_picture(key, 20))
         {
             Some(picture) => Pic::square(picture, 20.0).into(),
-            None => text(emoji_shortcode(key)).size(12).into(),
+            None => text(shortcode(key)).size(12).into(),
         }
     }
 }

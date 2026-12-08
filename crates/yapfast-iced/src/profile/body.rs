@@ -65,10 +65,10 @@ impl Mode {
                 name: 20.0,
             },
             Mode::Side => Metrics {
-                banner: 140.0,
-                avatar: 96.0,
-                pad: 20.0,
-                name: 26.0,
+                banner: 152.0,
+                avatar: 120.0,
+                pad: 24.0,
+                name: 22.0,
             },
         }
     }
@@ -78,6 +78,57 @@ impl Mode {
 /// card's ink.
 fn title<'a>(words: &'a str, ink: Color) -> Element<'a, Message> {
     text(words).size(12).font(BOLD).color(ink).into()
+}
+
+/// A stock profile section is only its title and content. An installed
+/// theme that names `card_section` gives it a frame and a 22 px title bar,
+/// as the Slint theme's `SectionBox` did.
+fn section_box<'a>(
+    theme: &crate::theme::Theme,
+    words: &'a str,
+    content: Element<'a, Message>,
+    ink: Color,
+    stock_title: bool,
+) -> Element<'a, Message> {
+    if !theme.has_surface("card_section") {
+        let mut section = column![].spacing(6);
+        if stock_title {
+            section = section.push(title(words, ink));
+        }
+        return section.push(content).into();
+    }
+
+    let words = theme.surface_words("card_section", words);
+    let (bar, bar_ink) = theme
+        .surface_bar("card_section")
+        .map_or((Color::TRANSPARENT.into(), ink), |(bar, text)| {
+            (bar, text.unwrap_or(ink))
+        });
+    let heading = container(
+        text(words)
+            .size(12)
+            .font(BOLD)
+            .color(bar_ink)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([0, 8])
+    .height(22)
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(bar),
+        ..Default::default()
+    });
+    let background = theme.surface_ground("card_section");
+    let border = theme.surface_border("card_section", 0.0, 0.0, Color::TRANSPARENT);
+    let shadow = theme.surface_shadow("card_section", iced::Shadow::default());
+    container(column![heading, container(content).padding(8)].spacing(0))
+        .style(move |_| container::Style {
+            background,
+            border,
+            shadow,
+            ..Default::default()
+        })
+        .into()
 }
 
 /// A thought's bubble over a profile's top: two dots, each `(x, y,
@@ -138,16 +189,37 @@ pub(super) fn profile_body<'a>(
             .interaction(iced::mouse::Interaction::Pointer)
             .into(),
         Some(name) => name,
-        None => selectable(ctx, profile.name.as_str(), metrics.name, BOLD, inks.ink),
+        // A theme that cuts names cuts a plain one here, as Slint's card.
+        None => {
+            crate::theme_chrome::name_ransom(
+                ctx,
+                profile.name.as_str(),
+                theme_size(ctx, metrics.name),
+            )
+            .unwrap_or_else(|| {
+                // In the theme's names face and weight, as Slint's
+                // `Look.name-font` (Hurt's blackletter).
+                selectable(
+                    ctx,
+                    profile.name.as_str(),
+                    metrics.name,
+                    plain_name_font(ctx, shown),
+                    inks.ink,
+                )
+            })
+        }
     };
     // Discord's card has the badges beside the username, up to six of
     // them (any number in the DM's panel); more go under the name, 2 px
     // below it, and the panel's own keep to their row below.
-    let beside = !mode.large()
+    let badges = ctx.state.cosmetics.badges;
+    let beside = badges
+        && !mode.large()
         && !profile.handle.is_empty()
         && !profile.badges.is_empty()
         && (mode == Mode::Docked || profile.badges.len() <= 6);
-    let under = mode == Mode::Card && !ctx.state.preview && !beside && !profile.badges.is_empty();
+    let under =
+        badges && mode == Mode::Card && !ctx.state.preview && !beside && !profile.badges.is_empty();
     let mut names = column![name].spacing(2);
     if let Some(line) = handle_line(ctx, shown, &inks, mode, beside) {
         names = names.push(line);
@@ -156,23 +228,39 @@ pub(super) fn profile_body<'a>(
         names = names.push(badge_rows(ctx, shown));
     }
     body = body.push(names);
+    if mode == Mode::Side && badges && !profile.badges.is_empty() {
+        body = body.push(badge_rows(ctx, shown));
+    }
     if mode.large()
         && let Some(actions) = profile_actions(ctx, shown, &inks)
     {
         body = body.push(actions);
     }
-    if !profile.badges.is_empty() && !beside && !under {
+    if mode != Mode::Side && badges && !profile.badges.is_empty() && !beside && !under {
         body = body.push(badge_rows(ctx, shown));
     }
-    if !mode.large() && !look.activities.is_empty() {
-        let mut activities = column![].spacing(12);
-        for activity in &look.activities {
-            let menu = (mode == Mode::Card && !look.bot && !ctx.state.preview).then_some(look.own);
-            activities = activities.push(crate::profile::activity::activity_card_view(
-                ctx, activity, &inks, menu,
-            ));
-        }
-        body = body.push(activities);
+    // Discord's card shows the first activity on its own tile, with the
+    // edge of the next behind it when there are more; that edge opens the
+    // full profile's Activity tab.
+    if !mode.large()
+        && let Some(first) = look.activities.first()
+    {
+        let menu = (mode == Mode::Card && !look.bot && !ctx.state.preview).then_some(look.own);
+        let card =
+            crate::profile::activity::activity_card_view(ctx, first, &inks, menu, false, look.bot);
+        // The voice card is the last of Discord's cards: one more behind.
+        let voice = crate::people::voice_spot(ctx.state, &profile.id).is_some();
+        body = body.push(activity_tiles(
+            card,
+            look.activities.len() > 1 || voice,
+            &inks,
+            mode,
+        ));
+    } else if !mode.large()
+        && let Some(card) = crate::profile::activity::voice_card(ctx, &profile.id, &inks, true)
+    {
+        // With nothing else going on, the call they're in is the card.
+        body = body.push(activity_tiles(card, false, &inks, mode));
     }
     if !mode.large() && !look.own && (!profile.friends.is_empty() || !profile.servers.is_empty()) {
         body = body.push(mutual_line(ctx, shown, &inks, mode));
@@ -187,13 +275,13 @@ pub(super) fn profile_body<'a>(
         // The DM's panel writes the account's date as plain text in the
         // card's ink, 7 px under its title.
         let panel = mode == Mode::Docked;
-        body = body.push(
-            column![
-                title("Member Since", inks.ink),
-                member_since(ctx, shown, &inks, panel)
-            ]
-            .spacing(if panel { 7 } else { 6 }),
-        );
+        body = body.push(section_box(
+            theme,
+            "Member Since",
+            member_since(ctx, shown, &inks, panel),
+            inks.ink,
+            true,
+        ));
     }
     if mode.large() && !look.friends_since.is_empty() {
         body = body.push(
@@ -205,14 +293,25 @@ pub(super) fn profile_body<'a>(
         );
     }
     if !profile.roles.is_empty() {
-        let mut roles = column![].spacing(6);
-        if mode.full() {
-            roles = roles.push(title("Roles", inks.ink));
-        }
-        body = body.push(roles.push(role_chips(ctx, shown, &inks)));
+        body = body.push(section_box(
+            theme,
+            "Roles",
+            role_chips(ctx, shown, &inks),
+            inks.ink,
+            mode.full(),
+        ));
     }
-    if mode.large() && !profile.connections.is_empty() {
-        body = body.push(connections(ctx, shown, &inks));
+    // The floating card shows them too, once Appearance says so.
+    if (mode.large() || (mode == Mode::Card && ctx.layout.prefs.card_connections))
+        && !profile.connections.is_empty()
+    {
+        body = body.push(
+            column![
+                title("Connections", inks.ink),
+                connection_rows(ctx, &profile.connections, &inks),
+            ]
+            .spacing(8),
+        );
     }
     if mode.large() && look.note_editable {
         body = body.push(note_editor(ctx, &inks));
@@ -220,7 +319,7 @@ pub(super) fn profile_body<'a>(
     if !look.note.is_empty() {
         body = body.push(text(look.note.as_str()).size(13).color(inks.ink3));
     }
-    if mode == Mode::Card && look.own {
+    if mode == Mode::Card && look.own && !look.previewing {
         let pencil = ctx.look.icon(Icon::Pencil, 18, rgb(theme.on_accent));
         body = body.push(
             action(
@@ -236,21 +335,52 @@ pub(super) fn profile_body<'a>(
     if mode != Mode::Side && !look.message_hint.is_empty() {
         body = body.push(message_box(ctx, shown, &inks));
     }
-    let mut content = column![].padding(Padding {
+    let inset_top = (!inks.themed && mode != Mode::Docked)
+        .then(|| theme.surface_inset_top("card"))
+        .flatten()
+        .unwrap_or(0.0);
+    let mut content = column![Space::new().height(inset_top)].padding(Padding {
         bottom: metrics.pad,
         ..Padding::ZERO
     });
     if private {
         content = content.push(private_bar(ctx, &inks));
     }
-    let content = content
-        .push(profile_top(ctx, shown, mode, width, pointed, &inks))
-        .push(body);
+    let top = profile_top(ctx, shown, mode, width, pointed, &inks);
+    let body: Element<'a, Message> = if mode == Mode::Side {
+        crate::widgets::scroll_view(body.width(Length::Fill))
+            .height(Length::Fill)
+            .style(crate::style::scrollbar(theme))
+            .into()
+    } else {
+        body.into()
+    };
+    let content = content.push(top).push(body);
     match mode {
-        Mode::Card => container(content)
-            .width(WIDTH)
-            .style(frame_style(inks, theme.edge, 12.0, true))
-            .into(),
+        Mode::Card => {
+            // A theme's card art (Zine's paper) lies on the card's ground,
+            // under its words; its pinning tape goes over the card's top
+            // edge in `card_view`, outside the card's scroll.
+            let content: Element<'a, Message> = match (!inks.themed)
+                .then(|| {
+                    crate::theme_art::art_under(
+                        ctx,
+                        yapfast_core::themes::package::art::ArtSurface::Card,
+                    )
+                })
+                .flatten()
+            {
+                // The words size the card; the art fills what they take.
+                Some(art) => iced::widget::Stack::with_children([content.into()])
+                    .push_under(art)
+                    .into(),
+                None => content.into(),
+            };
+            container(content)
+                .width(WIDTH)
+                .style(frame_style(inks, theme, theme.edge, 12.0, true))
+                .into()
+        }
         Mode::Side | Mode::Docked => content.into(),
     }
 }
@@ -315,16 +445,33 @@ fn profile_top<'a>(
     // colour (the theme's first colour on a themed card), else the
     // raised grey.
     let banner_size = Size::new(width, banner_height);
-    let top_corners = [12.0, 12.0, 0.0, 0.0];
+    // The card's own corners: a theme's `card` shape (Zine's square cut).
+    let corner = ctx.look.theme.surface_radius("card", 12.0);
+    let top_corners = [corner, corner, 0.0, 0.0];
+    let background = ctx.state.cosmetics.background;
     let moving = profile
         .banner
         .as_deref()
+        .filter(|_| background)
         .and_then(chat::moving_banner)
         .and_then(|url| ctx.moving(&url, banner_size, Rectangle::with_size(banner_size), true));
-    let still = profile.banner.as_deref().and_then(|url| {
-        crate::profile::profile_picture(ctx, shown, url, width as u32, banner_height as u32, true)
-    });
-    let banner_ground = crate::profile::banner_ground(ctx, shown)
+    let still = profile
+        .banner
+        .as_deref()
+        .filter(|_| background)
+        .and_then(|url| {
+            crate::profile::profile_picture(
+                ctx,
+                shown,
+                url,
+                width as u32,
+                banner_height as u32,
+                true,
+            )
+        });
+    let banner_ground = background
+        .then(|| crate::profile::banner_ground(ctx, shown))
+        .flatten()
         .map(hex)
         .or(inks.themed.then_some(inks.primary))
         .unwrap_or(ctx.look.theme.raised);
@@ -346,17 +493,32 @@ fn profile_top<'a>(
         pointed,
         inks.ground,
         mode,
-    ))
-    .interaction(if mode.large() {
-        iced::mouse::Interaction::default()
-    } else {
-        iced::mouse::Interaction::Pointer
-    });
-    // The picture opens the full profile.
-    let face = if mode.large() {
-        face
-    } else {
-        face.on_press(Message::Profile(Event::Enlarge(None, mode == Mode::Docked)))
+    ));
+    let view_avatar = profile
+        .avatar
+        .as_ref()
+        .filter(|url| !url.is_empty())
+        .map(|url| {
+            Message::Image(crate::image_viewer::Event::OpenAvatar(
+                profile.name.clone(),
+                url.clone(),
+            ))
+        });
+    let face = match (mode.large(), view_avatar) {
+        (true, Some(view)) => face
+            .on_press(view)
+            .interaction(iced::mouse::Interaction::Pointer),
+        (true, None) => face,
+        (false, view) => {
+            let face = face
+                .on_press(Message::Profile(Event::Enlarge(None, mode == Mode::Docked)))
+                .interaction(iced::mouse::Interaction::Pointer);
+            if let Some(view) = view {
+                face.on_right_press(view)
+            } else {
+                face
+            }
+        }
     };
     let mut top = stack![
         Space::new()
@@ -395,20 +557,44 @@ pub(super) fn profile_avatar<'a>(
     let profile = shown.look.profile();
     let ring = size + 12.0;
     let ring_size = Size::new(ring, ring);
+    // The ring takes the avatars' shape (Zine's square prints), as the
+    // face in it does.
+    let content = ctx.themes.content(
+        &ctx.look.theme.id,
+        ctx.layout.theme_content.contains(&ctx.look.theme.id),
+    );
+    let ring_radius = match content.map(|content| content.avatars.shape) {
+        Some(yapfast_core::themes::content::AvatarShape::Square) => 0.0,
+        Some(yapfast_core::themes::content::AvatarShape::Circle) => ring / 2.0,
+        Some(yapfast_core::themes::content::AvatarShape::Rounded) => {
+            content.map_or(8.0, |content| content.avatars.radius) + 6.0
+        }
+        _ => ctx.look.theme.avatar_radius(ring, ring / 2.0),
+    };
     let mut avatar = stack![
         container(Space::new())
             .width(ring)
             .height(ring)
-            .style(move |_| rounded(ground, ring / 2.0))
+            .style(move |_| rounded(ground, ring_radius))
     ];
-    let face: Element<'a, Message> = match profile.avatar.as_deref().and_then(|url| {
+    let at = Rectangle::new(Point::new(6.0, 6.0), Size::new(size, size));
+    let still = profile.avatar.as_deref().and_then(|url| {
         crate::profile::profile_picture(ctx, shown, url, size as u32, size as u32, true)
-    }) {
-        Some(picture) => Pic::new(picture, ring_size)
-            .at(Rectangle::new(Point::new(6.0, 6.0), Size::new(size, size)))
+    });
+    // A Nitro avatar plays while the card is pointed at, as its decoration.
+    let moving = profile
+        .avatar
+        .as_deref()
+        .filter(|_| pointed)
+        .and_then(looks::moving_avatar)
+        .and_then(|url| ctx.moving(&url, ring_size, at, true));
+    let face: Element<'a, Message> = match (moving, still) {
+        (Some(moving), still) => moving.radius(size / 2.0).still(still).into(),
+        (None, Some(picture)) => Pic::new(picture, ring_size)
+            .at(at)
             .radius(size / 2.0)
             .into(),
-        None => container(ctx.avatar(None, &profile.name, size, size / 2.0, 1.0))
+        (None, None) => container(ctx.avatar(None, &profile.name, size, size / 2.0, 1.0))
             .padding(6)
             .into(),
     };
@@ -495,15 +681,7 @@ fn thought_bubble<'a>(
     };
     let room = width - at.x - 12.0;
     let room = if large { room.min(180.0) } else { room };
-    let status = &shown.look.thought;
-    let mut words = row![].spacing(4);
-    if let Some(emoji) = &status.emoji {
-        let side = (size + 3.0_f32).round();
-        if let Some(picture) = ctx.picture(emoji, side as u32, side as u32, false) {
-            words = words.push(Pic::square(picture, side));
-        }
-    }
-    words = words.push(text(status.words.as_str()).size(size).color(inks.ink));
+    let words = thought_words(ctx, &shown.look.thought, size, inks.ink);
     let whole = ctx.profiles.bubble;
     let mut bubble_box = container(words)
         .padding([inset.1, inset.0])
@@ -519,24 +697,77 @@ fn thought_bubble<'a>(
     thought(inks, dots, at, bubble_box.into())
 }
 
+pub(super) fn thought_words<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    status: &'a crate::looks::Status,
+    size: f32,
+    ink: Color,
+) -> iced::widget::Row<'a, Message> {
+    let alone = emoji_alone(status);
+    let side = if alone { 32 } else { size.round() as u32 + 3 };
+    let mut words = status.words.as_str();
+    let picture = if let Some(emoji) = &status.emoji {
+        ctx.picture(emoji, side, side, false)
+    } else {
+        let (first, rest) = words.split_once(' ').unwrap_or((words, ""));
+        emojis::get(first).and_then(|emoji| {
+            let picture = ctx.emoji_picture(emoji.as_str(), side)?;
+            words = rest.trim_start();
+            Some(picture)
+        })
+    };
+    let mut content = row![].spacing(4).align_y(Alignment::Center);
+    if let Some(picture) = picture {
+        content = content.push(Pic::square(picture, side as f32));
+    }
+    if !words.is_empty() {
+        content = content.push(text(words).size(if alone { 29.0 } else { size }).color(ink));
+    }
+    content
+}
+
+/// Whether a status is emoji alone: a custom emoji with no words, or a
+/// few characters none of which is a letter, digit or ASCII.
+pub(crate) fn emoji_alone(status: &crate::looks::Status) -> bool {
+    let words = status.words.trim();
+    match &status.emoji {
+        Some(_) => words.is_empty(),
+        None => {
+            !words.is_empty()
+                && words.chars().count() <= 12
+                && words
+                    .chars()
+                    .all(|c| !c.is_ascii() && !c.is_alphanumeric() || c == ' ')
+        }
+    }
+}
+
 /// The friend request and the person's menu, over the banner's top
 /// right corner, as in Discord.
 fn banner_buttons<'a>(ctx: crate::ctx::Ctx<'a>, shown: &'a Shown) -> Element<'a, Message> {
     let look = &shown.look;
     let id = look.profile().id.clone();
     let round = |icon: Icon, label: &'static str, message: Option<Message>| {
+        let theme = ctx.look.theme;
         let enabled = message.is_some();
-        let rest = Color {
-            a: 0.5,
-            ..Color::BLACK
-        };
-        let lit = Color {
-            a: 0.7,
-            ..Color::BLACK
-        };
+        let rest = theme.token_colour(
+            "card-button",
+            Color {
+                a: 0.5,
+                ..Color::BLACK
+            },
+        );
+        let lit = theme.token_colour(
+            "card-button-hover",
+            Color {
+                a: 0.7,
+                ..Color::BLACK
+            },
+        );
+        let icon_ink = theme.token_colour("card-button-icon", Color::WHITE);
         let glyph = ctx
             .look
-            .glyph(icon, 18, Color::WHITE)
+            .glyph(icon, 18, icon_ink)
             .opacity(if enabled { 1.0 } else { 0.5 });
         let face = button(glyph.boxed(32))
             .padding(0)
@@ -586,13 +817,28 @@ pub(crate) fn profile_name<'a>(
     size: f32,
     ink: Color,
 ) -> Element<'a, Message> {
-    styled_name(ctx, shown, size).unwrap_or_else(|| {
-        text(shown.look.profile().name.clone())
-            .size(size)
-            .font(BOLD)
-            .color(ink)
-            .into()
-    })
+    // A theme that cuts names cuts a plain one here too, as Slint's card.
+    let name: Element<'a, Message> = styled_name(ctx, shown, size)
+        .or_else(|| {
+            crate::theme_chrome::name_ransom(ctx, &shown.look.profile().name, theme_size(ctx, size))
+        })
+        .unwrap_or_else(|| {
+            text(shown.look.profile().name.clone())
+                .size(theme_size(ctx, size))
+                .font(plain_name_font(ctx, shown))
+                .color(ink)
+                .into()
+        });
+    crate::theme_effects::slot(
+        name,
+        ctx,
+        yapfast_core::themes::package::Slot::ProfileName,
+        None,
+    )
+}
+
+fn theme_size(ctx: crate::ctx::Ctx<'_>, stock: f32) -> f32 {
+    ctx.look.theme.type_size("names", stock)
 }
 
 /// The name in its style, if it has one.
@@ -604,8 +850,10 @@ fn styled_name<'a>(
     let state = ctx.state;
     let profile = shown.look.profile();
     let style = state.cosmetics.style(profile.style.as_deref());
-    let dark = ctx.look.theme.dark;
-    let style = looks::name_look(style, &profile.name, false, dark)?;
+    let dark = name_on_dark(ctx.look.theme, profile.theme);
+    // A style without colours is its font alone: [`plain_name_font`].
+    let style = looks::name_look(style, &profile.name, false, dark)
+        .filter(|style| !style.colors.is_empty())?;
     let key = (
         profile
             .style
@@ -627,6 +875,33 @@ fn styled_name<'a>(
         });
     }
     Some(cached.as_ref().expect("made above").picture.view())
+}
+
+/// The font of a name drawn as text: its style's font when the style
+/// has no colours, as Discord draws it, else the usual bold.
+fn plain_name_font(ctx: crate::ctx::Ctx<'_>, shown: &Shown) -> iced::Font {
+    let profile = shown.look.profile();
+    let font = ctx
+        .state
+        .cosmetics
+        .style(profile.style.as_deref())
+        .and_then(|style| looks::name_look(Some(style), &profile.name, true, true))
+        .and_then(|look| look.font());
+    // No style font: the theme's names face, as a plain name takes it.
+    match font {
+        Some(_) => crate::fonts::style_font(font, 700),
+        None => ctx.look.theme.font("names", crate::fonts::BOLD),
+    }
+}
+
+/// Whether a styled name lies on a dark ground: a profile's own theme
+/// decides that, as its card is drawn in it, and the app's theme only
+/// without one. Taking the app's on a light profile theme drew a white
+/// name's style for a dark ground, white on the white card: that
+/// card showed no name.
+pub(crate) fn name_on_dark(theme: &crate::theme::Theme, colors: Option<[u32; 2]>) -> bool {
+    let inks = Inks::new(theme, colors, theme.sidebar);
+    if inks.themed { !inks.light } else { theme.dark }
 }
 
 /// Text on a profile that selects, to copy, as its plain name and its
@@ -745,12 +1020,14 @@ fn profile_actions<'a>(
         return None;
     }
     let ink = inks.ink;
-    let (rest, lit) = (Color { a: 0.12, ..ink }, Color { a: 0.2, ..ink });
+    let rest = theme.token_colour("card-button", Color { a: 0.12, ..ink });
+    let lit = theme.token_colour("card-button-hover", Color { a: 0.2, ..ink });
+    let btn_ink = theme.token_colour("card-button-icon", ink);
     let mut row = row![].spacing(8).align_y(Alignment::Center);
     if let Some((icon, label, message)) = look.offer.button(&id) {
         let accept = look.offer == Offer::Accept;
         let (accent, on_accent) = (theme.accent, theme.on_accent);
-        let face_ink = if accept { on_accent } else { ink };
+        let face_ink = if accept { on_accent } else { btn_ink };
         let enabled = message.is_some();
         row = row.push(
             button(
@@ -787,7 +1064,7 @@ fn profile_actions<'a>(
         );
     }
     let round = |icon: Icon, message: Message| {
-        button(ctx.look.glyph(icon, 18, ink).boxed(32))
+        button(ctx.look.glyph(icon, 18, btn_ink).boxed(32))
             .padding(0)
             .width(32)
             .height(32)
@@ -913,7 +1190,7 @@ fn badge_level_tip<'a>(
     let ground = theme.tooltip;
     container(card.push(words))
         .width(BADGE_TIP_WIDTH)
-        .style(move |_| crate::style::panel(ground, BADGE_TIP_EDGE, 8.0))
+        .style(move |_| crate::style::surface_panel(theme, "tooltip", ground, BADGE_TIP_EDGE, 8.0))
         .into()
 }
 
@@ -950,10 +1227,18 @@ fn mutual_line<'a>(
                 .height(18)
         ];
         for (index, friend) in profile.friends.iter().take(3).enumerate() {
-            faces = faces.push(placed(
+            // Yapfast's own: a face names its person when pointed at.
+            let face =
                 container(ctx.avatar(friend.avatar.as_deref(), &friend.name, 16.0, 8.0, 1.0))
                     .padding(1)
-                    .style(move |_| rounded(ground, 9)),
+                    .style(move |_| rounded(ground, 9));
+            faces = faces.push(placed(
+                tooltip(
+                    face,
+                    controls::tip(ctx.look.theme, friend.name.as_str()),
+                    tooltip::Position::Top,
+                )
+                .gap(6),
                 index as f32 * 12.0,
                 0.0,
             ));
@@ -988,7 +1273,12 @@ fn mutual_line<'a>(
             ];
             for (index, server) in profile.servers.iter().take(3).enumerate() {
                 icons = icons.push(placed(
-                    ctx.avatar(server.icon.as_deref(), &server.name, 16.0, 4.0, 1.0),
+                    tooltip(
+                        ctx.avatar(server.icon.as_deref(), &server.name, 16.0, 4.0, 1.0),
+                        controls::tip(ctx.look.theme, server.name.as_str()),
+                        tooltip::Position::Top,
+                    )
+                    .gap(6),
                     index as f32 * 12.0,
                     0.0,
                 ));
@@ -1097,6 +1387,8 @@ fn role_chips<'a>(ctx: crate::ctx::Ctx<'a>, shown: &'a Shown, inks: &Inks) -> El
     let profile = shown.look.profile();
     let ink = inks.ink;
     let faint = ctx.look.theme.faint;
+    // The theme's radii (square on Zine), as Slint's `Look.radius`.
+    let (dot_radius, chip_radius) = (ctx.look.theme.radius(6.0), ctx.look.theme.radius(8.0));
     let mut chips = row![].spacing(4);
     for role in &profile.roles {
         let dot = role.color.map_or(faint, hex);
@@ -1106,7 +1398,7 @@ fn role_chips<'a>(ctx: crate::ctx::Ctx<'a>, shown: &'a Shown, inks: &Inks) -> El
                     container(Space::new())
                         .width(12)
                         .height(12)
-                        .style(move |_| rounded(dot, 6)),
+                        .style(move |_| rounded(dot, dot_radius)),
                     text(role.name.as_str()).size(12).font(SEMIBOLD).color(ink)
                 ]
                 .spacing(6)
@@ -1120,7 +1412,7 @@ fn role_chips<'a>(ctx: crate::ctx::Ctx<'a>, shown: &'a Shown, inks: &Inks) -> El
             .height(24)
             .align_y(Alignment::Center)
             .style(move |_| container::Style {
-                border: crate::style::edge(faded(ink, 0.2), 8.0),
+                border: crate::style::edge(faded(ink, 0.2), chip_radius),
                 ..Default::default()
             }),
         );
@@ -1130,14 +1422,13 @@ fn role_chips<'a>(ctx: crate::ctx::Ctx<'a>, shown: &'a Shown, inks: &Inks) -> El
 
 /// Their accounts on other services: each one's name, verified, and
 /// where it opens.
-fn connections<'a>(
+pub(super) fn connection_rows<'a>(
     ctx: crate::ctx::Ctx<'a>,
-    shown: &'a Shown,
+    connections: &'a [chat::ProfileConnection],
     inks: &Inks,
 ) -> Element<'a, Message> {
-    let profile = shown.look.profile();
-    let mut list = column![title("Connections", inks.ink)].spacing(8);
-    for connection in &profile.connections {
+    let mut list = column![].spacing(8);
+    for connection in connections {
         let mut name = row![
             text(connection.name.as_str())
                 .size(14)
@@ -1161,7 +1452,8 @@ fn connections<'a>(
                     .color(inks.ink3),
             );
         }
-        let entry = row![ctx.look.glyph(Icon::Chain, 24, inks.ink2), words]
+        let icon = Icon::for_connection(&connection.kind);
+        let entry = row![ctx.look.glyph(icon, 24, inks.ink2), words]
             .spacing(8)
             .align_y(Alignment::Center);
         list = list.push(match &connection.url {
@@ -1215,6 +1507,11 @@ fn message_box<'a>(
     inks: &Inks,
 ) -> Element<'a, Message> {
     let (ground, ink, hint, accent) = (inks.message, inks.ink, inks.ink2, ctx.look.theme.accent);
+    // The theme's field shape (Zine's square 2 px ink), as Slint's.
+    let border = ctx
+        .look
+        .theme
+        .surface_border("field", 8.0, 0.0, Color::TRANSPARENT);
     let field = text_input(&shown.look.message_hint, &ctx.profiles.field)
         .id(iced::widget::Id::new(MESSAGE_FIELD))
         .size(14)
@@ -1228,7 +1525,7 @@ fn message_box<'a>(
         .on_submit(Message::Profile(Event::Send))
         .style(move |_, _| text_input::Style {
             background: ground.into(),
-            border: crate::style::round(8),
+            border,
             icon: ink,
             placeholder: hint,
             value: ink,
@@ -1244,4 +1541,60 @@ fn message_box<'a>(
             .padding([0, 10]),
     ]
     .into()
+}
+
+/// The first activity's card on its tile, as Discord's popout stacks it:
+/// with more, a sliver of the next tile shows under it, which opens the
+/// full profile's Activity tab.
+fn activity_tiles<'a>(
+    card: Element<'a, Message>,
+    more: bool,
+    inks: &Inks,
+    mode: Mode,
+) -> Element<'a, Message> {
+    let (tile, hover) = (inks.tile, inks.hover);
+    let tile_style = move |_: &iced::Theme| container::Style {
+        background: Some(tile.into()),
+        border: Border {
+            radius: 8.0.into(),
+            ..Border::default()
+        },
+        ..Default::default()
+    };
+    let front = container(card)
+        .padding(8)
+        .width(Length::Fill)
+        .style(tile_style);
+    if !more {
+        return front.into();
+    }
+    let behind = button(Space::new().width(Length::Fill).height(6))
+        .padding(0)
+        .on_press(Message::Profile(Event::Enlarge(
+            Some(Tab::Activity),
+            mode == Mode::Docked,
+        )))
+        .style(move |_, status| button::Style {
+            background: Some(
+                match status {
+                    button::Status::Hovered | button::Status::Pressed => mix_tile(tile, hover),
+                    _ => Color {
+                        a: tile.a * 0.6,
+                        ..tile
+                    },
+                }
+                .into(),
+            ),
+            border: Border {
+                radius: corners([0.0, 0.0, 8.0, 8.0]),
+                ..Border::default()
+            },
+            ..Default::default()
+        });
+    column![front, container(behind).padding([0.0, 8.0])].into()
+}
+
+/// A tile's colour with the pointer's wash over it.
+fn mix_tile(tile: Color, hover: Color) -> Color {
+    crate::theme::mix(tile, Color { a: 1.0, ..hover }, hover.a)
 }

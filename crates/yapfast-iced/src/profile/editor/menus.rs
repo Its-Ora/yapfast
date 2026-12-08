@@ -88,12 +88,18 @@ pub(super) fn menu_list<'a>(
     for (entry, pressed) in rows {
         list = list.push(ctx.look.menu_item(entry, Light::Pointer, pressed));
     }
-    opaque(
-        container(list)
-            .padding(6)
-            .width(Length::Fill)
-            .style(controls::menu_panel(ctx.look.theme)),
-    )
+    let panel = container(list)
+        .padding(6)
+        .width(Length::Fill)
+        .style(controls::menu_panel(ctx.look.theme));
+    opaque(controls::themed_outline(
+        panel,
+        ctx.look.theme,
+        "menu",
+        ctx.look.theme.menu_line,
+        1.0,
+        8.0,
+    ))
 }
 
 /// The pencil, or the lock where Nitro is wanted, on a dark disc.
@@ -146,20 +152,24 @@ pub(super) fn tag_picker<'a>(
     };
     face = face.push(ctx.look.glyph(Icon::ChevronDown, 14, ink2));
     let ink = inks.ink;
-    let chip = button(face)
-        .padding(Padding {
-            left: 7.0,
-            right: 10.0,
-            top: 0.0,
-            bottom: 0.0,
-        })
-        .height(24)
-        .on_press(message(Event::Pop(Some(Pop::Tag))))
-        .style(controls::lit_style(
-            Some(faded(ink, 0.07)),
-            faded(ink, 0.12),
-            7.0,
-        ));
+    let chip = button(
+        container(face)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        left: 7.0,
+        right: 10.0,
+        top: 0.0,
+        bottom: 0.0,
+    })
+    .height(24)
+    .on_press(message(Event::Pop(Some(Pop::Tag))))
+    .style(controls::lit_style(
+        Some(faded(ink, 0.07)),
+        faded(ink, 0.12),
+        7.0,
+    ));
     let list = (editor.pop == Some(Pop::Tag)).then(|| tag_list(ctx, editor));
     Popover::new(chip, list, Side::Below)
         .width(Width::Own(270.0))
@@ -206,22 +216,28 @@ pub(super) fn tag_list<'a>(ctx: crate::ctx::Ctx<'a>, editor: &'a Editor) -> Elem
             message(Event::Tag(id.to_owned())),
         ));
     }
-    opaque(
-        container(
-            column![
-                form::field(theme, TAG_SEARCH, "Search", &editor.tag_query)
-                    .size(13)
-                    .padding(7)
-                    .on_input(|query| message(Event::TagQuery(query))),
-                scroll_view(rows)
-                    .height(Length::Shrink)
-                    .style(scrollbar(theme)),
-            ]
-            .spacing(6),
-        )
-        .padding(8)
-        .max_height(290)
-        .width(Length::Fill)
-        .style(controls::menu_panel(theme)),
+    let panel = container(
+        column![
+            form::field(theme, TAG_SEARCH, "Search", &editor.tag_query)
+                .size(13)
+                .padding(7)
+                .on_input(|query| message(Event::TagQuery(query))),
+            scroll_view(rows)
+                .height(Length::Shrink)
+                .style(scrollbar(theme)),
+        ]
+        .spacing(6),
     )
+    .padding(8)
+    .max_height(290)
+    .width(Length::Fill)
+    .style(controls::menu_panel(theme));
+    opaque(controls::themed_outline(
+        panel,
+        theme,
+        "menu",
+        theme.menu_line,
+        1.0,
+        8.0,
+    ))
 }

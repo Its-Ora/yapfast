@@ -1,6 +1,6 @@
 //! The composer's text field, and the picker's search field: a multi-line
-//! field that grows with its text up to ten lines, then scrolls to keep the
-//! caret in view. Enter sends and Shift+Enter breaks the line; with
+//! field that grows with its text until its height limit, then scrolls to
+//! keep the caret in view. Enter sends and Shift+Enter breaks the line; with
 //! suggestions over it, Up and Down move through them, Tab or Enter takes
 //! one and Escape closes them. Mouse and keyboard selection (a click with
 //! Shift held extends it), Ctrl+A, C, X and V, and undo (Ctrl+Z,
@@ -14,9 +14,14 @@
 //! iced's editor (`graphics::text::Editor`, cosmic-text's): the preedit goes
 //! into the text at the caret, underlined, and comes out again before the
 //! committed text goes in, so the draft, undo and the core never see it.
+//!
+//! The header's search box draws its filters as Discord's does: runs of the
+//! text as pills, keys in semibold ([`Field::pills`]), and some removed
+//! whole by Backspace or Delete at their edge or inside ([`Field::atoms`]).
 
 use std::{
     cell::RefCell,
+    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -31,7 +36,7 @@ use iced::{
         text::{
             self, LineHeight, Wrapping,
             editor::{Action, Cursor, Edit, Editor as _, Motion, Position, Selection},
-            highlighter::{Highlighter as _, PlainText},
+            highlighter::{self, Highlighter, PlainText},
         },
         widget::{Id, Tree, operation, tree},
     },
@@ -39,9 +44,13 @@ use iced::{
     window,
 };
 
-use crate::fonts::REGULAR;
+use crate::fonts::{REGULAR, SEMIBOLD};
+use crate::widgets::flick::{Flick, Room, Rooms};
 
 type Renderer = iced::Renderer;
+
+/// Marks an overflowing field for the surrounding scroll view's wheel routing.
+pub(crate) struct WheelField;
 
 /// What the field tells the app.
 #[derive(Clone, Debug)]
@@ -107,6 +116,12 @@ struct Inner {
     preedit: Option<(Position, Position)>,
     /// The height last laid out, for what opens over the composer.
     height: f32,
+    /// The text has runs in semibold, which a layout without pills undoes.
+    styled: bool,
+    /// How far a one-line field's text is scrolled left, to keep the caret
+    /// in view.
+    scroll_x: f32,
+    scroll: Option<Scroll>,
 }
 
 /// The composer's text and its history, which the app keeps per channel
@@ -125,6 +140,9 @@ impl Default for Draft {
             last: None,
             preedit: None,
             height: 48.0,
+            styled: false,
+            scroll_x: 0.0,
+            scroll: None,
         }))
     }
 }
@@ -160,9 +178,15 @@ fn position(text: &str, at: usize) -> Position {
 }
 
 impl Draft {
-    /// The text, without any preedit.
+    /// The text, with an input method's preedit in it while it composes.
     pub fn text(&self) -> String {
         whole(&self.0.borrow().editor)
+    }
+
+    /// Whether an input method is composing: its preedit is in the text,
+    /// not typed yet.
+    pub fn composing(&self) -> bool {
+        self.0.borrow().preedit.is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -196,10 +220,11 @@ impl Draft {
     }
 
     /// Replaces the text, as picking a mention or an emoji does, with the
-    /// caret at `caret`: one undo step.
+    /// caret at `caret`: one undo step. A preedit goes with the old text.
     pub fn replace(&self, text: &str, caret: usize) {
         let mut inner = self.0.borrow_mut();
         inner.remember(Kind::Other);
+        inner.preedit = None;
         inner.editor = Editor::with_text(text);
         let at = position(text, caret);
         inner.editor.move_to(Cursor {
@@ -264,16 +289,30 @@ impl Typed {
     /// (AltGr's is), Space, Backspace or Delete. Enter isn't one: Discord's
     /// sends the draft, which a stray press after a menu closes shouldn't.
     pub fn of(key: &key::Key, modifiers: keyboard::Modifiers) -> Option<Self> {
+        let text = match key.as_ref() {
+            key::Key::Character(text) => Some(text),
+            key::Key::Named(key::Named::Space) => Some(" "),
+            _ => None,
+        };
+        Self::from_key_text(key, modifiers, text)
+    }
+
+    /// Uses the layout's committed text. A dead key can have a shortcut
+    /// label even while it is waiting for the next key to produce text.
+    pub fn from_key_text(
+        key: &key::Key,
+        modifiers: keyboard::Modifiers,
+        text: Option<&str>,
+    ) -> Option<Self> {
         if (modifiers.command() && !modifiers.alt()) || modifiers.logo() {
             return None;
         }
         match key.as_ref() {
-            key::Key::Character(text) if text.chars().all(|c| !c.is_control()) => {
-                Some(Self::Text(text.to_owned()))
-            }
-            key::Key::Named(key::Named::Space) => Some(Self::Text(" ".to_owned())),
             key::Key::Named(key::Named::Backspace) => Some(Self::Backspace),
             key::Key::Named(key::Named::Delete) => Some(Self::Delete),
+            key::Key::Character(_) | key::Key::Named(key::Named::Space) => text
+                .filter(|text| !text.is_empty() && text.chars().all(|c| !c.is_control()))
+                .map(|text| Self::Text(text.to_owned())),
             _ => None,
         }
     }
@@ -368,6 +407,8 @@ pub struct Field<'a, M> {
     /// Room above and below the text, and either side.
     pad: Padding,
     lines: f32,
+    max_height: Option<f32>,
+    scrollbar: crate::widgets::Scroller,
     /// A search field: one line, no line breaks.
     single: bool,
     /// Enter breaks the line rather than sending, as in a plain text box.
@@ -378,12 +419,42 @@ pub struct Field<'a, M> {
     tabs: bool,
     /// Takes no input, its text greyed.
     enabled: bool,
+    /// Runs drawn as pills, and their inks.
+    pills: Vec<Pill>,
+    pill_inks: Option<PillInks>,
+    /// Runs Backspace and Delete take whole.
+    atoms: Vec<Range<usize>>,
     colors: Colors,
     /// The line round it while it has the keys, and its corners.
     ring: Option<Color>,
     radius: f32,
     on: fn(Event) -> M,
 }
+
+/// A run of the text, by byte offsets, drawn as a pill: a filter's key, in
+/// semibold, or its answer. Runs that meet are one pill, as Discord's
+/// search box joins a key and its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pill {
+    pub range: Range<usize>,
+    pub bold: bool,
+}
+
+/// A pill's ground and outline.
+#[derive(Clone, Copy, Debug)]
+pub struct PillInks {
+    pub ground: Color,
+    pub line: Color,
+}
+
+/// A pill's height, its corners' radius and the room either side of its
+/// text, as Discord's search tokens have (`searchToken`).
+const PILL_HEIGHT: f32 = 22.0;
+const PILL_RADIUS: f32 = 4.0;
+const PILL_PAD: f32 = 1.0;
+
+/// The room a one-line field lays its text out in: more than any line.
+const UNWRAPPED: f32 = 100_000.0;
 
 #[derive(Clone, Copy)]
 pub struct Colors {
@@ -416,11 +487,16 @@ impl<'a, M: Clone> Field<'a, M> {
                 left: 6.0,
             },
             lines: 10.0,
+            max_height: None,
+            scrollbar: crate::widgets::Scroller::default(),
             single: false,
             breaks: false,
             pastes: false,
             tabs: false,
             enabled: true,
+            pills: Vec::new(),
+            pill_inks: None,
+            atoms: Vec::new(),
             colors,
             ring: None,
             radius: 8.0,
@@ -437,6 +513,20 @@ impl<'a, M: Clone> Field<'a, M> {
     /// Tab and Backspace at an empty field's start go to the app.
     pub fn tabs(mut self, tabs: bool) -> Self {
         self.tabs = tabs;
+        self
+    }
+
+    /// Draws `pills` behind the text, in `inks`.
+    pub fn pills(mut self, pills: Vec<Pill>, inks: PillInks) -> Self {
+        self.pills = pills;
+        self.pill_inks = Some(inks);
+        self
+    }
+
+    /// Backspace with the caret inside one of `atoms` or at its end, or
+    /// Delete inside or at its start, removes it whole.
+    pub fn atoms(mut self, atoms: Vec<Range<usize>>) -> Self {
+        self.atoms = atoms;
         self
     }
 
@@ -468,6 +558,11 @@ impl<'a, M: Clone> Field<'a, M> {
         self
     }
 
+    pub fn font(mut self, font: Font) -> Self {
+        self.font = font;
+        self
+    }
+
     pub fn suggesting(mut self, suggesting: bool) -> Self {
         self.suggesting = suggesting;
         self
@@ -480,6 +575,18 @@ impl<'a, M: Clone> Field<'a, M> {
 
     pub fn lines(mut self, lines: f32) -> Self {
         self.lines = lines;
+        self
+    }
+
+    /// A message field can use up to half the window, including its padding, as
+    /// Discord's text area stops at 50vh.
+    pub fn message_height(
+        mut self,
+        window_height: f32,
+        scrollbar: crate::widgets::Scroller,
+    ) -> Self {
+        self.max_height = Some(window_height * 0.5);
+        self.scrollbar = scrollbar;
         self
     }
 
@@ -503,11 +610,71 @@ struct State {
     told: bool,
     last_click: Option<mouse::Click>,
     dragging: bool,
+    drag_scroll_at: Option<Instant>,
+    drag_scroll_remainder: f32,
+    scrollbar_grip: Option<f32>,
     /// A left or middle press began in the field: its release copies the
     /// selection to the primary selection, or pastes from it.
     pressed: Option<mouse::Button>,
     /// The keys held, for Shift with a click.
     modifiers: keyboard::Modifiers,
+    wheel: Flick,
+    wheel_remainder: f32,
+}
+
+impl State {
+    fn stop_wheel(&mut self) {
+        self.wheel.stop();
+        self.wheel_remainder = 0.0;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scroll {
+    offset: f32,
+    max: f32,
+}
+
+impl Scroll {
+    fn rooms(self, remainder: f32) -> Rooms {
+        Rooms {
+            y: Room {
+                offset: (self.offset + remainder).clamp(0.0, self.max),
+                max: self.max,
+            },
+            ..Rooms::default()
+        }
+    }
+
+    fn of(editor: &Editor) -> Option<Self> {
+        let buffer = editor.buffer();
+        let scroll = buffer.scroll();
+        let line = buffer.metrics().line_height;
+        // Unvisited lines may not have wrapping cached yet. Count them as
+        // one line until their layout is available.
+        let mut total = 0.0;
+        let mut offset = scroll.vertical;
+        for (index, row) in buffer.lines.iter().enumerate() {
+            let height = row.layout_opt().map_or(1, |layout| layout.len()) as f32 * line;
+            total += height;
+            if index < scroll.line {
+                offset += height;
+            }
+        }
+        let max = total - editor.bounds().height;
+        (max > 0.5).then_some(Self { offset, max })
+    }
+
+    fn thumb(self, track: Rectangle) -> Rectangle {
+        let height = (track.height * track.height / (track.height + self.max))
+            .clamp(track.height.min(20.0), track.height);
+        Rectangle {
+            x: track.x + (track.width - 4.0).max(0.0) / 2.0,
+            y: track.y + (track.height - height) * (self.offset / self.max).clamp(0.0, 1.0),
+            width: 4.0_f32.min(track.width),
+            height,
+        }
+    }
 }
 
 struct Focus {
@@ -540,6 +707,7 @@ pub fn holds_keys(taken: u64) -> bool {
 }
 
 const BLINK: u128 = 500;
+const DRAG_SCROLL: Duration = Duration::from_millis(24);
 
 /// What a paste puts in a field: in a one-line field, its line breaks as
 /// spaces.
@@ -607,6 +775,192 @@ impl<M: Clone> Field<'_, M> {
         shell.publish((self.on)(Event::Moved(caret)));
     }
 
+    fn shape_editor(&self, editor: &mut Editor, bounds: Size) {
+        editor.update(
+            bounds,
+            self.font,
+            self.size.into(),
+            LineHeight::Absolute(self.line.into()),
+            if self.single {
+                Wrapping::None
+            } else {
+                Wrapping::WordOrGlyph
+            },
+            &mut PlainText::new(&()),
+        );
+    }
+
+    fn scroll_lines(&self, inner: &mut Inner, lines: i32) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        let before = inner.editor.buffer().scroll();
+        let bounds = inner.editor.bounds();
+        inner.editor.perform(Action::Scroll { lines });
+        self.shape_editor(&mut inner.editor, bounds);
+        let moved = inner.editor.buffer().scroll() != before;
+        if moved {
+            inner.scroll = Scroll::of(&inner.editor);
+        }
+        moved
+    }
+
+    fn wheel_step(&self, inner: &mut Inner, state: &mut State, pixels: f32) -> bool {
+        if pixels == 0.0 {
+            return false;
+        }
+        // The editor accepts whole lines. Carry the unspent distance so
+        // the wheel animation can reveal them one at a time.
+        let distance = state.wheel_remainder + pixels;
+        let lines = (distance / self.line).round() as i32;
+        state.wheel_remainder = distance - lines as f32 * self.line;
+        self.scroll_lines(inner, lines)
+    }
+
+    fn scrollbar_track(&self, bounds: Rectangle, text: Rectangle) -> Rectangle {
+        Rectangle {
+            x: text.x + text.width,
+            y: text.y,
+            width: (bounds.x + bounds.width - text.x - text.width).max(0.0),
+            height: text.height,
+        }
+    }
+
+    fn pull_scrollbar(&self, inner: &mut Inner, track: Rectangle, y: f32, grip: f32) -> bool {
+        let Some(scroll) = inner.scroll else {
+            return false;
+        };
+        let thumb = scroll.thumb(track);
+        let travel = track.height - thumb.height;
+        if travel <= 0.0 {
+            return false;
+        }
+        let share = ((y - track.y - grip * thumb.height) / travel).clamp(0.0, 1.0);
+        let lines = if share == 0.0 || share == 1.0 {
+            // A line can wrap at most once per byte. Jump all the way to
+            // the edge even if intermediate wrapping is not cached yet.
+            let limit = inner
+                .editor
+                .buffer()
+                .lines
+                .iter()
+                .map(|line| line.text().len().max(1))
+                .sum::<usize>()
+                .min(i32::MAX as usize) as i32;
+            if share == 0.0 { -limit } else { limit }
+        } else {
+            ((share * scroll.max - scroll.offset) / self.line).round() as i32
+        };
+        self.scroll_lines(inner, lines)
+    }
+
+    fn drag_selection(
+        &self,
+        inner: &mut Inner,
+        at: Point,
+        text: Rectangle,
+        shown: Rectangle,
+        shell: &mut Shell<'_, M>,
+    ) {
+        let y =
+            at.y.clamp(shown.y, (shown.y + shown.height - 0.5).max(shown.y));
+        let at = Point::new(at.x, y) - (self.origin(inner, text) - Point::ORIGIN);
+        let before = inner.editor.cursor().position;
+        inner.editor.perform(Action::Drag(at));
+        if inner.editor.cursor().position != before {
+            self.moved(inner, shell);
+        }
+        shell.request_redraw();
+    }
+
+    /// Scrolls a one-line field's text so the caret shows in `room`.
+    fn follow_caret(&self, inner: &mut Inner, room: f32) {
+        if !self.single {
+            return;
+        }
+        let room = room.max(1.0);
+        let mut scroll = inner.scroll_x;
+        if let Some(caret) = self.caret(inner) {
+            if caret.x < scroll {
+                scroll = caret.x;
+            } else if caret.x + 1.0 > scroll + room {
+                scroll = caret.x + 1.0 - room;
+            }
+        }
+        let most = (inner.editor.min_bounds().width + 1.0 - room).max(0.0);
+        inner.scroll_x = scroll.clamp(0.0, most);
+    }
+
+    /// Where the text's corner is drawn: the text's room, less the scroll.
+    fn origin(&self, inner: &Inner, text_bounds: Rectangle) -> Point {
+        Point::new(text_bounds.x - inner.scroll_x, text_bounds.y)
+    }
+
+    /// Removes the atom Backspace (`back`) or Delete takes at the caret,
+    /// with nothing selected: whether there was one.
+    fn take_atom(&self, inner: &mut Inner, back: bool) -> bool {
+        if inner.editor.copy().is_some() {
+            return false;
+        }
+        let text = whole(&inner.editor);
+        let caret = offset(&inner.editor, inner.editor.cursor().position);
+        let Some(atom) = self.atoms.iter().find(|atom| {
+            fits(&text, atom)
+                && if back {
+                    atom.start < caret && caret <= atom.end
+                } else {
+                    atom.start <= caret && caret < atom.end
+                }
+        }) else {
+            return false;
+        };
+        inner.remember(Kind::Other);
+        inner.editor.move_to(Cursor {
+            position: position(&text, atom.end),
+            selection: Some(position(&text, atom.start)),
+        });
+        inner.editor.perform(Action::Edit(Edit::Delete));
+        true
+    }
+
+    /// The pills' boxes: runs that meet joined, each line of a run its own.
+    fn pill_boxes(&self, inner: &Inner, origin: Point) -> Vec<Rectangle> {
+        if inner.preedit.is_some() {
+            return Vec::new();
+        }
+        let text = whole(&inner.editor);
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for pill in self.pills.iter().filter(|pill| fits(&text, &pill.range)) {
+            match runs.last_mut() {
+                Some(last) if last.end == pill.range.start => last.end = pill.range.end,
+                _ => runs.push(pill.range.clone()),
+            }
+        }
+        let mut boxes = Vec::new();
+        for range in runs {
+            let (start, end) = (position(&text, range.start), position(&text, range.end));
+            let from = cosmic_text::Cursor::new(start.line, start.column);
+            let to = cosmic_text::Cursor::new(end.line, end.column);
+            for run in inner
+                .editor
+                .buffer()
+                .layout_runs()
+                .filter(|run| (start.line..=end.line).contains(&run.line_i))
+            {
+                if let Some((x, width)) = run.highlight(from, to)
+                    && width > 0.0
+                {
+                    let y = run.line_top + (self.line - PILL_HEIGHT) / 2.0;
+                    boxes.push(Rectangle::new(
+                        Point::new(origin.x + x - PILL_PAD, origin.y + y),
+                        Size::new(width + 2.0 * PILL_PAD, PILL_HEIGHT),
+                    ));
+                }
+            }
+        }
+        boxes
+    }
+
     /// The caret's place, from the text's corner.
     fn caret(&self, inner: &Inner) -> Option<Point> {
         match inner.editor.selection() {
@@ -639,19 +993,46 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
     ) -> layout::Node {
         let width = limits.max().width;
         // As many lines as it shows, and no taller than its room.
-        let most = (self.lines * self.line)
-            .min(limits.max().height - self.pad.y())
-            .max(self.line);
+        let maximum = self
+            .max_height
+            .unwrap_or(self.lines * self.line + self.pad.y());
+        let room = maximum.min(limits.max().height) - self.pad.y();
+        let most = (room / self.line).floor().max(1.0) * self.line;
         let mut inner = self.draft.0.borrow_mut();
-        inner.editor.update(
-            Size::new((width - self.pad.x()).max(1.0), most),
-            self.font,
-            self.size.into(),
-            LineHeight::Absolute(self.line.into()),
-            Wrapping::WordOrGlyph,
-            &mut PlainText::new(&()),
-        );
+        // A one-line field's text runs on past its end, scrolled to the
+        // caret, as a search box's does.
+        let room = if self.single {
+            UNWRAPPED
+        } else {
+            (width - self.pad.x()).max(1.0)
+        };
+        self.shape_editor(&mut inner.editor, Size::new(room, most));
+        // Keys in semibold, or back to regular once there are none; not
+        // while an input method composes, which moves the text.
+        let bold: Vec<Range<usize>> = if inner.preedit.is_none() {
+            let text = whole(&inner.editor);
+            self.pills
+                .iter()
+                .filter(|pill| pill.bold && fits(&text, &pill.range))
+                .map(|pill| pill.range.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !bold.is_empty() || inner.styled {
+            inner.styled = !bold.is_empty();
+            inner
+                .editor
+                .highlight(self.font, &mut Bold::new(&bold), |_| highlighter::Format {
+                    color: None,
+                    font: Some(SEMIBOLD),
+                });
+        }
         let content = inner.editor.min_bounds().height.clamp(self.line, most);
+        inner.scroll = (!self.single && content + 0.5 >= most)
+            .then(|| Scroll::of(&inner.editor))
+            .flatten();
+        self.follow_caret(&mut inner, width - self.pad.x());
         inner.height = content + self.pad.y();
         layout::Node::new(Size::new(width, content + self.pad.y()))
     }
@@ -664,7 +1045,11 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
         operation: &mut dyn operation::Operation,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        operation.focusable(Some(&self.id), layout.bounds(), state);
+        let bounds = layout.bounds();
+        operation.focusable(Some(&self.id), bounds, state);
+        if self.enabled && self.draft.0.borrow().scroll.is_some() {
+            operation.custom(Some(&self.id), bounds, &mut WheelField);
+        }
     }
 
     fn update(
@@ -676,12 +1061,15 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
         _renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, M>,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
         if !self.enabled || state.focus.as_ref().is_some_and(|focus| !focus.holds()) {
             state.focus = None;
             state.dragging = false;
+            state.drag_scroll_at = None;
+            state.scrollbar_grip = None;
+            state.stop_wheel();
         }
         // Focus moves by the app's tasks as well as by presses: the next
         // event after it tells the app.
@@ -694,11 +1082,20 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
         }
         let bounds = layout.bounds();
         let text_bounds = self.text_bounds(layout);
+        let track = self.scrollbar_track(bounds, text_bounds);
+        let pointer = match cursor {
+            mouse::Cursor::Available(point) | mouse::Cursor::Levitating(point) => Some(point),
+            mouse::Cursor::Unavailable => None,
+        };
         match event {
             iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers;
             }
             iced::Event::Window(window::Event::Unfocused) => {
+                state.dragging = false;
+                state.drag_scroll_at = None;
+                state.scrollbar_grip = None;
+                state.stop_wheel();
                 if let Some(focus) = &mut state.focus {
                     focus.window_focused = false;
                 }
@@ -711,6 +1108,33 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                 }
             }
             iced::Event::Window(window::Event::RedrawRequested(now)) => {
+                if state.wheel.moving() {
+                    let mut inner = self.draft.0.borrow_mut();
+                    if let Some(scroll) = inner.scroll {
+                        let step = state.wheel.frame(*now, scroll.rooms(state.wheel_remainder));
+                        self.wheel_step(&mut inner, state, step.y);
+                        if state.wheel.moving() {
+                            shell.request_redraw();
+                        }
+                    } else {
+                        state.stop_wheel();
+                    }
+                }
+                if state.drag_scroll_at.is_some_and(|at| *now >= at) {
+                    state.drag_scroll_at = None;
+                    if let (Some(at), Some(shown)) = (pointer, text_bounds.intersection(viewport)) {
+                        let speed = drag_scroll_lines(at, shown);
+                        let distance = speed as f32 * 0.8 + state.drag_scroll_remainder;
+                        let lines = distance.round() as i32;
+                        state.drag_scroll_remainder = distance - lines as f32;
+                        let mut inner = self.draft.0.borrow_mut();
+                        if speed != 0 && self.scroll_lines(&mut inner, lines) {
+                            self.drag_selection(&mut inner, at, text_bounds, shown, shell);
+                            state.drag_scroll_at = Some(*now + DRAG_SCROLL);
+                            shell.request_redraw_at(*now + DRAG_SCROLL);
+                        }
+                    }
+                }
                 // The caret's blink, the only thing the window does at rest.
                 if let Some(focus) = &mut state.focus
                     && focus.window_focused
@@ -721,7 +1145,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                     let inner = self.draft.0.borrow();
                     if let Some(caret) = self.caret(&inner) {
                         // The input method's window goes at the caret.
-                        let at = caret + Vector::new(text_bounds.x, text_bounds.y);
+                        let at = caret + (self.origin(&inner, text_bounds) - Point::ORIGIN);
                         shell.request_input_method(&InputMethod::<&str>::Enabled {
                             cursor: Rectangle::new(at, Size::new(1.0, self.line)),
                             purpose: input_method::Purpose::Normal,
@@ -733,15 +1157,35 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                 return;
             }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                state.stop_wheel();
+                state.drag_scroll_remainder = 0.0;
+                if !shell.is_event_captured()
+                    && let Some(at) = cursor.position_over(track)
+                {
+                    let mut inner = self.draft.0.borrow_mut();
+                    if let Some(scroll) = inner.scroll {
+                        let thumb = scroll.thumb(track);
+                        let grip = if (thumb.y..=thumb.y + thumb.height).contains(&at.y) {
+                            (at.y - thumb.y) / thumb.height
+                        } else {
+                            0.5
+                        };
+                        state.scrollbar_grip = Some(grip);
+                        self.pull_scrollbar(&mut inner, track, at.y, grip);
+                        shell.capture_event();
+                        shell.request_redraw();
+                        return;
+                    }
+                }
                 let Some(at) = cursor.position_in(text_bounds.expand(self.pad)) else {
                     state.focus = None;
                     state.dragging = false;
                     state.pressed = None;
                     return;
                 };
-                let at = at - Vector::new(self.pad.left, self.pad.top);
-                let click = mouse::Click::new(at, mouse::Button::Left, state.last_click);
                 let mut inner = self.draft.0.borrow_mut();
+                let at = at - Vector::new(self.pad.left - inner.scroll_x, self.pad.top);
+                let click = mouse::Click::new(at, mouse::Button::Left, state.last_click);
                 inner.drop_preedit();
                 inner.editor.perform(match click.kind() {
                     // With Shift held, the selection runs from where it
@@ -762,6 +1206,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
             }
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 if let Some(at) = cursor.position_over(bounds) {
+                    state.stop_wheel();
                     state.focus = Some(Focus::now());
                     shell.publish((self.on)(Event::Menu(at)));
                     shell.capture_event();
@@ -772,6 +1217,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
             // under it; its release pastes the primary selection there.
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)) => {
                 if cursor.is_over(bounds) {
+                    state.stop_wheel();
                     state.focus = Some(Focus::now());
                     state.pressed = Some(mouse::Button::Middle);
                     shell.capture_event();
@@ -786,8 +1232,8 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                 let Some(at) = cursor.position_in(text_bounds.expand(self.pad)) else {
                     return;
                 };
-                let at = at - Vector::new(self.pad.left, self.pad.top);
                 let mut inner = self.draft.0.borrow_mut();
+                let at = at - Vector::new(self.pad.left - inner.scroll_x, self.pad.top);
                 inner.drop_preedit();
                 inner.editor.perform(Action::Click(at));
                 match clipboard.read(clipboard::Kind::Primary) {
@@ -809,6 +1255,12 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
             // selection, as the desktop's other fields do.
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 state.dragging = false;
+                state.drag_scroll_at = None;
+                if state.scrollbar_grip.take().is_some() {
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
                 if state.pressed.take() == Some(mouse::Button::Left)
                     && let Some(selection) = self.draft.0.borrow().editor.copy()
                 {
@@ -816,33 +1268,72 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                 }
                 return;
             }
-            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
-                if let Some(at) = cursor.position() {
-                    let at = at - Vector::new(text_bounds.x, text_bounds.y);
-                    let mut inner = self.draft.0.borrow_mut();
-                    inner.editor.perform(Action::Drag(at));
-                    self.moved(&inner, shell);
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. })
+                if state.scrollbar_grip.is_some() =>
+            {
+                if let (Some(at), Some(grip)) = (pointer, state.scrollbar_grip)
+                    && self.pull_scrollbar(&mut self.draft.0.borrow_mut(), track, at.y, grip)
+                {
                     shell.request_redraw();
+                }
+                shell.capture_event();
+                return;
+            }
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.dragging => {
+                if let (Some(at), Some(shown)) = (pointer, text_bounds.intersection(viewport)) {
+                    let mut inner = self.draft.0.borrow_mut();
+                    self.drag_selection(&mut inner, at, text_bounds, shown, shell);
+                    if inner.scroll.is_some() && drag_scroll_lines(at, shown) != 0 {
+                        let at = *state
+                            .drag_scroll_at
+                            .get_or_insert_with(|| Instant::now() + DRAG_SCROLL);
+                        shell.request_redraw_at(at);
+                    } else {
+                        state.drag_scroll_at = None;
+                    }
                 }
                 return;
             }
-            iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
+            iced::Event::Mouse(mouse::Event::WheelScrolled { delta })
+                if !self.single && cursor.is_over(bounds) && !shell.is_event_captured() =>
+            {
                 let mut inner = self.draft.0.borrow_mut();
-                let height = inner.editor.min_bounds().height;
-                if height + 1.0 >= self.lines * self.line {
-                    let lines = match delta {
-                        mouse::ScrollDelta::Lines { y, .. } => -y * 3.0,
-                        mouse::ScrollDelta::Pixels { y, .. } => -y / self.line,
+                if let Some(scroll) = inner.scroll {
+                    let (y, pixels) = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => (*y, false),
+                        mouse::ScrollDelta::Pixels { y, .. } => (*y, true),
                     };
-                    inner.editor.perform(Action::Scroll {
-                        lines: lines.round() as i32,
-                    });
+                    if y == 0.0 {
+                        return;
+                    }
+                    // Keep vertical wheel input inside the field at its ends, too.
                     shell.capture_event();
-                    shell.request_redraw();
+                    let now = Instant::now();
+                    let pointer = pointer.unwrap_or(Point::ORIGIN);
+                    let rooms = scroll.rooms(state.wheel_remainder);
+                    let moved = if pixels {
+                        let by = Vector::new(0.0, -y / crate::widgets::pixel_scale());
+                        state.wheel.touchpad(now, by, pointer, rooms).moved
+                    } else {
+                        let by = Vector::new(0.0, -y * 3.0 * self.line);
+                        state.wheel.wheel(now, by, pointer, rooms).moved
+                    };
+                    if self.wheel_step(&mut inner, state, moved.y) || state.wheel.moving() {
+                        shell.request_redraw();
+                    }
                 }
                 return;
             }
             _ => {}
+        }
+        if state.focus.is_some()
+            && matches!(
+                event,
+                iced::Event::InputMethod(_)
+                    | iced::Event::Keyboard(keyboard::Event::KeyPressed { .. })
+            )
+        {
+            state.stop_wheel();
         }
         let Some(focus) = &mut state.focus else {
             return;
@@ -949,7 +1440,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                     (Some(key::Named::Backspace), _) if self.tabs && inner.editor.is_empty() => {
                         return publish(shell, Event::BackFromEmpty);
                     }
-                    (Some(key::Named::ArrowUp), _) if modifiers.alt() && !self.single => {
+                    (Some(key::Named::ArrowUp), _)
+                        if *modifiers == keyboard::Modifiers::ALT && !self.single =>
+                    {
                         return publish(shell, Event::UpToMessages);
                     }
                     (_, Some('v')) if command && !modifiers.alt() && self.pastes => {
@@ -999,6 +1492,16 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                     }
                     (_, Some('e')) if command && !modifiers.shift() => {
                         return publish(shell, Event::Emoji);
+                    }
+                    (Some(key::Named::Backspace), _)
+                        if !command && self.take_atom(&mut inner, true) =>
+                    {
+                        self.edited(&inner, shell);
+                    }
+                    (Some(key::Named::Delete), _)
+                        if !command && self.take_atom(&mut inner, false) =>
+                    {
+                        self.edited(&inner, shell);
                     }
                     (Some(key::Named::Backspace), _) => {
                         if command && inner.editor.copy().is_none() {
@@ -1064,7 +1567,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
         use iced::advanced::{Renderer as _, text::Renderer as _};
@@ -1083,7 +1586,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
             },
             self.colors.ground,
         );
-        let inner = self.draft.0.borrow();
+        let mut inner = self.draft.0.borrow_mut();
+        self.follow_caret(&mut inner, text_bounds.width);
+        let inner = inner;
         if inner.editor.is_empty() && inner.preedit.is_none() {
             renderer.fill_text(
                 text::Text {
@@ -1102,7 +1607,26 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                 text_bounds,
             );
         }
-        let translation = Vector::new(text_bounds.x, text_bounds.y);
+        let origin = self.origin(&inner, text_bounds);
+        let translation = origin - Point::ORIGIN;
+        if let Some(inks) = self.pill_inks {
+            for pill in self.pill_boxes(&inner, origin) {
+                if let Some(pill) = bounds.intersection(&pill) {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: pill,
+                            border: Border {
+                                color: inks.line,
+                                width: 1.0,
+                                radius: PILL_RADIUS.into(),
+                            },
+                            ..Default::default()
+                        },
+                        inks.ground,
+                    );
+                }
+            }
+        }
         // The selection under the text.
         if state.focus.is_some()
             && let Selection::Range(ranges) = inner.editor.selection()
@@ -1121,12 +1645,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
             }
         }
         if !inner.editor.is_empty() {
-            renderer.fill_editor(
-                &inner.editor,
-                text_bounds.position(),
-                self.colors.text,
-                text_bounds,
-            );
+            renderer.fill_editor(&inner.editor, origin, self.colors.text, text_bounds);
         }
         // The preedit, underlined where it sits in the text.
         if let Some((start, end)) = inner.preedit {
@@ -1140,7 +1659,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
             {
                 if let Some((x, width)) = run.highlight(from, to) {
                     let line = Rectangle::new(
-                        Point::new(text_bounds.x + x, text_bounds.y + run.line_y + 3.0),
+                        Point::new(origin.x + x, origin.y + run.line_y + 3.0),
                         Size::new(width, 1.0),
                     );
                     if let Some(line) = text_bounds.expand(4.0).intersection(&line) {
@@ -1170,6 +1689,23 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                 );
             }
         }
+        if let Some(scroll) = inner.scroll {
+            let track = self.scrollbar_track(bounds, text_bounds);
+            let thumb = scroll.thumb(track);
+            let ink = if state.scrollbar_grip.is_some() || cursor.is_over(track) {
+                self.scrollbar.pointed
+            } else {
+                self.scrollbar.rest
+            };
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: thumb,
+                    border: Border::default().rounded(2.0),
+                    ..Default::default()
+                },
+                ink,
+            );
+        }
     }
 
     fn mouse_interaction(
@@ -1180,11 +1716,84 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
+        if self.draft.0.borrow().scroll.is_some()
+            && cursor.is_over(self.scrollbar_track(layout.bounds(), self.text_bounds(layout)))
+        {
+            mouse::Interaction::Pointer
+        } else if cursor.is_over(layout.bounds()) {
             mouse::Interaction::Text
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+fn drag_scroll_lines(at: Point, shown: Rectangle) -> i32 {
+    let top = shown.y + 3.0;
+    let bottom = shown.y + shown.height - 3.0;
+    let speed = |distance: f32| 2 + (distance / 16.0).min(4.0) as i32;
+    if at.y <= top {
+        -speed(top - at.y)
+    } else if at.y >= bottom {
+        speed(at.y - bottom)
+    } else {
+        0
+    }
+}
+
+/// Whether `range` is a run of `text`, on its characters' edges.
+fn fits(text: &str, range: &Range<usize>) -> bool {
+    range.start < range.end
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+        && text.is_char_boundary(range.end)
+}
+
+/// Marks the pills' keys for the editor's semibold, from the first line on:
+/// runs by byte offsets in the whole text, cut to each line.
+struct Bold {
+    runs: Vec<Range<usize>>,
+    line: usize,
+    /// Where the next line starts in the whole text.
+    start: usize,
+}
+
+impl Highlighter for Bold {
+    type Settings = Vec<Range<usize>>;
+    type Highlight = ();
+    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, ())>;
+
+    fn new(runs: &Self::Settings) -> Self {
+        Self {
+            runs: runs.clone(),
+            line: 0,
+            start: 0,
+        }
+    }
+
+    fn update(&mut self, runs: &Self::Settings) {
+        *self = Self::new(runs);
+    }
+
+    fn change_line(&mut self, _line: usize) {
+        self.line = 0;
+        self.start = 0;
+    }
+
+    fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
+        let (start, end) = (self.start, self.start + line.len());
+        self.line += 1;
+        self.start = end + 1;
+        self.runs
+            .iter()
+            .filter(|run| run.start < end && run.end > start)
+            .map(|run| (run.start.max(start) - start..run.end.min(end) - start, ()))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    fn current_line(&self) -> usize {
+        self.line
     }
 }
 
@@ -1229,7 +1838,7 @@ mod pointer_tests {
     };
     use iced_test::runtime::{UserInterface, user_interface::Cache};
 
-    use super::{Colors, Draft, Field};
+    use super::{Colors, Draft, Field, Pill, PillInks};
     use crate::testing::{Message, install_fonts};
 
     /// The desktop's clipboards, as a field reads and writes them.
@@ -1300,6 +1909,388 @@ mod pointer_tests {
             all.extend(events.iter().cloned());
             let _ = ui.update(&all, cursor, &mut renderer, clipboards, &mut messages);
         }
+    }
+
+    /// A key press that writes `letter`, or a named key's.
+    fn key(key: keyboard::Key, text: Option<&str>) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            repeat: false,
+            text: text.map(Into::into),
+        })
+    }
+
+    #[test]
+    fn backspace_and_delete_take_an_atom_whole_and_pills_keep_the_text() {
+        install_fonts();
+        let mut renderer = iced_test::futures::futures::executor::block_on(iced::Renderer::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            None,
+        ))
+        .expect("a headless renderer");
+        let draft = Draft::default();
+        draft.reset("hi has: image");
+        let colors = Colors {
+            ground: Color::BLACK,
+            text: Color::WHITE,
+            placeholder: Color::WHITE,
+            selection: Color::WHITE,
+        };
+        let backspace = keyboard::Key::Named(keyboard::key::Named::Backspace);
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let home = keyboard::Key::Named(keyboard::key::Named::Home);
+        let right = keyboard::Key::Named(keyboard::key::Named::ArrowRight);
+        let left = mouse::Button::Left;
+        let click = || [press(left), release(left)];
+        // Each step's UI is new, so a click gives it the keys again; the
+        // last starts over and deletes from inside the key.
+        let steps: [(Option<&str>, Vec<Event>); 3] = [
+            (
+                None,
+                [click().as_slice(), &[key(backspace.clone(), None)]].concat(),
+            ),
+            (None, [click().as_slice(), &[key(backspace, None)]].concat()),
+            (
+                Some("hi has: image"),
+                [
+                    click().as_slice(),
+                    &[
+                        key(home, None),
+                        key(right.clone(), None),
+                        key(right.clone(), None),
+                        key(right, None),
+                        key(delete, None),
+                    ],
+                ]
+                .concat(),
+            ),
+        ];
+        let texts = ["hi has:", "hi ", "hi  image"];
+        let mut clipboards = Clipboards::default();
+        for ((reset, events), want) in steps.iter().zip(texts) {
+            if let Some(text) = reset {
+                draft.reset(text);
+            }
+            let text = draft.text();
+            // The app's pills and atoms for the text as it is.
+            let atoms: Vec<_> = [3..7, 7..13]
+                .into_iter()
+                .filter(|atom| atom.end <= text.len())
+                .collect();
+            let pills = atoms
+                .iter()
+                .map(|range| Pill {
+                    range: range.clone(),
+                    bold: range.start == 3,
+                })
+                .collect();
+            let field = Field::new(
+                &draft,
+                Id::new("field"),
+                String::new(),
+                |_| Message::Nothing,
+                colors,
+            )
+            .single()
+            .pills(
+                pills,
+                PillInks {
+                    ground: Color::BLACK,
+                    line: Color::WHITE,
+                },
+            )
+            .atoms(atoms);
+            let mut ui = UserInterface::build(
+                container(field).width(400).height(50),
+                Size::new(400.0, 100.0),
+                Cache::default(),
+                &mut renderer,
+            );
+            let cursor = mouse::Cursor::Available(END);
+            let mut all = vec![Event::Mouse(mouse::Event::CursorMoved { position: END })];
+            all.extend(events.iter().cloned());
+            let _ = ui.update(
+                &all,
+                cursor,
+                &mut renderer,
+                &mut clipboards,
+                &mut Vec::new(),
+            );
+            assert_eq!(draft.text(), want);
+        }
+    }
+
+    #[test]
+    fn a_one_line_field_scrolls_sideways_to_the_caret() {
+        install_fonts();
+        let mut renderer = iced_test::futures::futures::executor::block_on(iced::Renderer::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            None,
+        ))
+        .expect("a headless renderer");
+        let draft = Draft::default();
+        draft.reset(&"word ".repeat(40));
+        let colors = Colors {
+            ground: Color::BLACK,
+            text: Color::WHITE,
+            placeholder: Color::WHITE,
+            selection: Color::WHITE,
+        };
+        let left = mouse::Button::Left;
+        let mut scrolls = Vec::new();
+        for named in [keyboard::key::Named::End, keyboard::key::Named::Home] {
+            let field = Field::new(
+                &draft,
+                Id::new("field"),
+                String::new(),
+                |_| Message::Nothing,
+                colors,
+            )
+            .single();
+            let mut ui = UserInterface::build(
+                container(field).width(400).height(50),
+                Size::new(400.0, 100.0),
+                Cache::default(),
+                &mut renderer,
+            );
+            let events = [
+                Event::Mouse(mouse::Event::CursorMoved { position: START }),
+                press(left),
+                release(left),
+                key(keyboard::Key::Named(named), None),
+            ];
+            let _ = ui.update(
+                &events,
+                mouse::Cursor::Available(START),
+                &mut renderer,
+                &mut Clipboards::default(),
+                &mut Vec::new(),
+            );
+            // Laid out again, as the app's view is after the message.
+            let field = Field::new(
+                &draft,
+                Id::new("field"),
+                String::new(),
+                |_| Message::Nothing,
+                colors,
+            )
+            .single();
+            let _ = UserInterface::build(
+                container(field).width(400).height(50),
+                Size::new(400.0, 100.0),
+                ui.into_cache(),
+                &mut renderer,
+            );
+            scrolls.push(draft.0.borrow().scroll_x);
+        }
+        assert!(scrolls[0] > 1000.0, "at the end: {scrolls:?}");
+        assert_eq!(scrolls[1], 0.0, "back at the start");
+    }
+
+    #[test]
+    fn the_wheel_reveals_both_ends_of_a_long_field_without_a_click() {
+        let draft = Draft::default();
+        let text = (1..=20)
+            .map(|line| format!("Line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        draft.reset(&text);
+        install_fonts();
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(400.0, 300.0),
+            scroll_field(&draft),
+        );
+        ui.point_at(START);
+        let scroll = |y| {
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y },
+            })
+        };
+        let visible = || {
+            let inner = draft.0.borrow();
+            let mut lines = inner.editor.buffer().layout_runs();
+            let first = lines.next().map(|run| run.line_i);
+            let last = lines.last().map(|run| run.line_i);
+            (first, last)
+        };
+        let offset = || draft.0.borrow().scroll.expect("overflow").offset;
+        let frame = |at| Event::Window(iced::window::Event::RedrawRequested(at));
+        assert_eq!(visible().1, Some(19));
+        let bottom = offset();
+        ui.simulate([scroll(1.0)]);
+        let start = std::time::Instant::now();
+        ui.simulate([frame(start + std::time::Duration::from_millis(36))]);
+        let moved = bottom - offset();
+        assert!(moved > 0.0 && moved < 72.0, "first frame moved {moved}");
+        ui.simulate([frame(start + std::time::Duration::from_millis(200))]);
+        assert_eq!(offset(), bottom - 72.0);
+        ui.simulate([scroll(20.0)]);
+        ui.simulate([frame(
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+        )]);
+        assert_eq!(visible().0, Some(0));
+        ui.simulate([scroll(-20.0)]);
+        ui.simulate([frame(
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+        )]);
+        assert_eq!(visible().1, Some(19));
+        for _ in 0..4 {
+            ui.simulate([Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 6.0 },
+            })]);
+        }
+        assert_eq!(offset(), bottom - 24.0, "small touchpad deltas accumulate");
+        assert_eq!(draft.text(), text);
+    }
+
+    #[test]
+    fn a_message_field_only_scrolls_when_it_outgrows_its_window_space() {
+        let draft = Draft::default();
+        draft.reset(&"line\n".repeat(12));
+        install_fonts();
+        for (height, overflow) in [(1000.0, false), (320.0, true), (1000.0, false)] {
+            let field = scroll_field(&draft).message_height(height, Default::default());
+            let _ui = iced_test::Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(400.0, height),
+                field,
+            );
+            assert_eq!(draft.0.borrow().scroll.is_some(), overflow);
+        }
+    }
+
+    #[test]
+    fn an_overflowing_field_keeps_the_wheel_at_both_ends_inside_a_scrolled_list() {
+        use crate::widgets::{scroll_view, swipe};
+
+        let draft = Draft::default();
+        draft.reset(&"line\n".repeat(20));
+        install_fonts();
+        let list = scroll_view(iced::widget::column![
+            iced::widget::Space::new().height(50),
+            scroll_field(&draft).lines(4.0),
+            iced::widget::Space::new().height(600),
+        ])
+        .on_scroll(Message::Scrolled)
+        .height(300);
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(400.0, 300.0),
+            list,
+        );
+        let scroll = || draft.0.borrow().scroll.expect("overflow");
+        ui.point_at(Point::new(50.0, 30.0));
+        // The wheel starts in the list, bringing the field under the same pointer.
+        ui.simulate(swipe(-30.0));
+        let wheel = |y| {
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y },
+            })
+        };
+        ui.simulate(swipe(720.0));
+        assert_eq!(scroll().offset, 0.0);
+        ui.simulate(swipe(24.0));
+        ui.simulate([wheel(1.0)]);
+        ui.simulate(swipe(-720.0));
+        assert_eq!(scroll().offset, scroll().max);
+        ui.simulate(swipe(-24.0));
+        ui.simulate([wheel(-1.0)]);
+        ui.simulate([Event::Window(iced::window::Event::RedrawRequested(
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+        ))]);
+        let offsets: Vec<_> = ui
+            .into_messages()
+            .filter_map(|message| match message {
+                Message::Scrolled(viewport) => Some(viewport.absolute_offset().y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offsets, [30.0]);
+    }
+
+    #[test]
+    fn the_thumb_and_a_held_selection_can_scroll_to_both_ends() {
+        use std::time::Instant;
+
+        let draft = Draft::default();
+        let text = (1..=20)
+            .map(|line| format!("Line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        draft.reset(&text);
+        install_fonts();
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(400.0, 300.0),
+            scroll_field(&draft).lines(4.0),
+        );
+        let left = mouse::Button::Left;
+        let drag = |ui: &mut iced_test::Simulator<'_, Message>, at| {
+            ui.point_at(at);
+            ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position: at })]);
+        };
+        let offset = || draft.0.borrow().scroll.expect("overflow").offset;
+        let bottom = offset();
+        ui.point_at(Point::new(397.0, 16.0));
+        ui.simulate([press(left)]);
+        assert_eq!(offset(), 0.0);
+        drag(&mut ui, Point::new(397.0, 150.0));
+        assert_eq!(offset(), bottom);
+        ui.simulate([release(left)]);
+        assert!(draft.selection().is_none());
+
+        for (from, to, expected) in [
+            (Point::new(100.0, 100.0), Point::new(0.0, 2.0), 0.0),
+            (Point::new(8.0, 16.0), Point::new(120.0, 200.0), bottom),
+        ] {
+            ui.point_at(from);
+            ui.simulate([press(left)]);
+            drag(&mut ui, to);
+            let now = Instant::now();
+            let before = offset();
+            for frame in 1..=22 {
+                ui.simulate([Event::Window(iced::window::Event::RedrawRequested(
+                    now + super::DRAG_SCROLL * frame,
+                ))]);
+                if frame == 1 {
+                    let moved = (offset() - before).abs();
+                    if expected == 0.0 {
+                        assert_eq!(moved, 48.0, "near edge");
+                    } else {
+                        assert!(moved > 100.0, "far from edge: {moved}");
+                    }
+                } else if frame == 2 && expected == 0.0 {
+                    assert_eq!((offset() - before).abs(), 72.0, "reduced second step");
+                }
+            }
+            assert_eq!(offset(), expected);
+            assert_eq!(draft.selection().as_deref(), Some(text.as_str()));
+            ui.simulate([release(left)]);
+        }
+    }
+
+    fn scroll_field(draft: &Draft) -> Field<'_, Message> {
+        Field::new(
+            draft,
+            Id::new("field"),
+            String::new(),
+            |_| Message::Nothing,
+            Colors {
+                ground: Color::BLACK,
+                text: Color::WHITE,
+                placeholder: Color::WHITE,
+                selection: Color::WHITE,
+            },
+        )
     }
 
     fn press(button: mouse::Button) -> Event {

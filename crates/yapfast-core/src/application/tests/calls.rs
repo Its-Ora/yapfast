@@ -69,6 +69,7 @@ fn in_call(id: &str, local: bool, streaming: bool) -> voice::Participant {
         muted: false,
         deafened: false,
         server_muted: false,
+        speaking_blocked: false,
         server_deafened: false,
         speaking: false,
         connected: true,
@@ -465,11 +466,21 @@ fn preview_and_voice_switching_need_no_backend_and_voice_survives_navigation() {
         sounds(&app.dispatch(Action::Voice(voice::Command::Deafen(false)))),
         [Sound::Undeafen]
     );
+    // Muted before the deafening, and so after it.
     assert!(app.state.voice.muted);
     // Unmuting while deafened undeafens too.
     app.dispatch(Action::Voice(voice::Command::Deafen(true)));
     assert_eq!(
         sounds(&app.dispatch(Action::Voice(voice::Command::Mute(false)))),
+        [Sound::Undeafen]
+    );
+    assert!(!app.state.voice.muted && !app.state.voice.deafened);
+    // Deafening mutes one who talks, and undeafening gives the microphone
+    // back, as Discord's client does.
+    app.dispatch(Action::Voice(voice::Command::Deafen(true)));
+    assert!(app.state.voice.muted && app.state.voice.deafened);
+    assert_eq!(
+        sounds(&app.dispatch(Action::Voice(voice::Command::Deafen(false)))),
         [Sound::Undeafen]
     );
     assert!(!app.state.voice.muted && !app.state.voice.deafened);
@@ -480,12 +491,85 @@ fn preview_and_voice_switching_need_no_backend_and_voice_survives_navigation() {
     // The preference that unmutes on joining does so without a sound.
     assert!(app.dispatch(Action::UnmuteOnJoin).is_empty());
     assert!(!app.state.voice.muted);
-    // And the one that deafens, which mutes as well.
-    assert!(app.dispatch(Action::DeafenOnJoin).is_empty());
+    // And the one that deafens, which mutes as well, until undeafened.
+    assert!(
+        app.dispatch(Action::DeafenOnJoin { unmuted: false })
+            .is_empty()
+    );
     assert!(app.state.voice.muted && app.state.voice.deafened);
+    app.dispatch(Action::Voice(voice::Command::Deafen(false)));
+    assert!(!app.state.voice.muted, "unmuted before the deafening");
+    // Joined muted and deafened, undeafening leaves the mute; with the
+    // preference to join unmuted, it turns the microphone on.
+    for unmuted in [false, true] {
+        app.dispatch(Action::Voice(voice::Command::Mute(true)));
+        app.dispatch(Action::DeafenOnJoin { unmuted });
+        assert!(app.state.voice.muted && app.state.voice.deafened);
+        app.dispatch(Action::Voice(voice::Command::Deafen(false)));
+        assert_eq!(app.state.voice.muted, !unmuted);
+    }
+    // Muting while deafened is the user's own mute, which stays.
+    app.dispatch(Action::Voice(voice::Command::Deafen(true)));
+    app.dispatch(Action::Voice(voice::Command::Mute(true)));
+    app.dispatch(Action::Voice(voice::Command::Deafen(false)));
+    assert!(app.state.voice.muted && !app.state.voice.deafened);
     assert!(app.dispatch(Action::Logout).is_empty());
     assert!(!app.state.preview);
     assert!(!app.state.voice.active());
+}
+
+/// As Discord's client: watching a stream while one other is watched
+/// takes its place; beside it when asked to, and once two are watched,
+/// every next one goes beside them.
+#[test]
+fn a_second_stream_replaces_the_first_unless_watched_alongside() {
+    let mut app = connected();
+    let watching = |users: &[&str]| -> Vec<voice::Watching> {
+        users
+            .iter()
+            .map(|&user| voice::Watching {
+                user: user.into(),
+                name: user.into(),
+                opening: false,
+                frames: None,
+                viewers: vec![],
+            })
+            .collect()
+    };
+    let commands = |effects: Vec<Effect>| -> Vec<voice::Command> {
+        effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Backend(Command::Voice(command)) => Some(command),
+                _ => None,
+            })
+            .collect()
+    };
+    let watch = |user: &str| Action::Voice(voice::Command::Watch(user.into()));
+    app.state.voice = voice::State {
+        phase: Phase::Connected,
+        room: Some("lounge".into()),
+        watching: watching(&["sam"]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        commands(app.dispatch(watch("kim"))).as_slice(),
+        [voice::Command::StopWatching(sam), voice::Command::Watch(kim)] if sam == "sam" && kim == "kim"
+    ));
+    assert!(matches!(
+        commands(app.dispatch(Action::WatchAlongside("kim".into()))).as_slice(),
+        [voice::Command::Watch(kim)] if kim == "kim"
+    ));
+    app.state.voice.watching = watching(&["sam", "kim"]);
+    assert!(matches!(
+        commands(app.dispatch(watch("lee"))).as_slice(),
+        [voice::Command::Watch(lee)] if lee == "lee"
+    ));
+    app.state.voice.watching = watching(&[]);
+    assert!(matches!(
+        commands(app.dispatch(watch("lee"))).as_slice(),
+        [voice::Command::Watch(lee)] if lee == "lee"
+    ));
 }
 
 #[test]
@@ -499,6 +583,7 @@ fn streams_sound_as_others_start_and_stop_watching() {
         muted: false,
         deafened: false,
         server_muted: false,
+        speaking_blocked: false,
         server_deafened: false,
         speaking: false,
         connected: true,
@@ -519,18 +604,20 @@ fn streams_sound_as_others_start_and_stop_watching() {
         ],
         sharing: sharing.map(|viewers| voice::Sharing {
             phase: voice::SharePhase::Live,
+            gpu_encoding_fallback: false,
             frames: frames.clone(),
             viewers: viewers.iter().map(|&viewer| viewer.into()).collect(),
         }),
-        watching: watching.map(|viewers| {
-            Box::new(voice::Watching {
+        watching: watching
+            .map(|viewers| voice::Watching {
                 user: "sam".into(),
                 name: "sam".into(),
                 opening: false,
                 frames: None,
                 viewers: viewers.iter().map(|&viewer| viewer.into()).collect(),
             })
-        }),
+            .into_iter()
+            .collect(),
         ..Default::default()
     };
     let mut heard = |state: voice::State| sounds(&app.apply(Event::Voice(state)));
@@ -566,6 +653,7 @@ fn others_going_live_and_ending_sounds_but_not_as_anyone_comes_or_goes_streaming
         muted: false,
         deafened: false,
         server_muted: false,
+        speaking_blocked: false,
         server_deafened: false,
         speaking: false,
         connected: true,
@@ -625,6 +713,7 @@ fn calls_sound_as_people_come_and_go_but_not_while_reconnecting_or_ringing() {
         muted: false,
         deafened: false,
         server_muted: false,
+        speaking_blocked: false,
         server_deafened: false,
         speaking: false,
         connected,
@@ -685,10 +774,18 @@ fn calls_sound_as_people_come_and_go_but_not_while_reconnecting_or_ringing() {
         [Effect::Backend(Command::Voice(voice::Command::Mute(false)))]
     ));
     assert!(matches!(
-        app.dispatch(Action::DeafenOnJoin).as_slice(),
+        app.dispatch(Action::DeafenOnJoin { unmuted: false })
+            .as_slice(),
         [Effect::Backend(Command::Voice(voice::Command::Deafen(
             true
         )))]
+    ));
+    assert!(matches!(
+        app.dispatch(Action::DeafenOnJoin { unmuted: true })
+            .as_slice(),
+        [Effect::Backend(Command::Voice(
+            voice::Command::DeafenUnmuted
+        ))]
     ));
 }
 
@@ -753,6 +850,7 @@ fn native_voice_switch_is_explicit_and_rechecks_trust_before_leaving() {
 fn discord_dm_calls_start_ring_and_are_answered() {
     use yapfast_discord::service::{Conversation, Snapshot, Status, VoiceMember};
     let person = |id: &str, name: &str| VoiceMember {
+        joined: None,
         user_id: id.into(),
         name: name.into(),
         avatar: format!("{id}.png"),
@@ -762,7 +860,10 @@ fn discord_dm_calls_start_ring_and_are_answered() {
         video: false,
         elsewhere: false,
         server_muted: false,
+        speaking_blocked: false,
         server_deafened: false,
+        style: None,
+        tag: None,
     };
     let snapshot = |ringing: Vec<VoiceMember>, in_call: Vec<VoiceMember>| Snapshot {
         status: Status::Online,
@@ -845,6 +946,7 @@ fn discord_dm_calls_start_ring_and_are_answered() {
 fn do_not_disturb_shows_a_call_without_notifying() {
     use yapfast_discord::service::{Conversation, DO_NOT_DISTURB, Snapshot, Status, VoiceMember};
     let ann = VoiceMember {
+        joined: None,
         user_id: "2".into(),
         name: "Ann".into(),
         avatar: "2.png".into(),
@@ -854,7 +956,10 @@ fn do_not_disturb_shows_a_call_without_notifying() {
         video: false,
         elsewhere: false,
         server_muted: false,
+        speaking_blocked: false,
         server_deafened: false,
+        style: None,
+        tag: None,
     };
     let mut app = Application::default();
     let effects = app.apply(discord_event(Snapshot {
@@ -867,6 +972,7 @@ fn do_not_disturb_shows_a_call_without_notifying() {
             people: 2,
             person: Some("2".into()),
             ringing: vec![VoiceMember {
+                joined: None,
                 user_id: "1".into(),
                 name: "Me".into(),
                 ..ann.clone()

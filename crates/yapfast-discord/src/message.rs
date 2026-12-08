@@ -25,7 +25,11 @@ use crate::{
 pub(crate) const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 const DEFAULT: u64 = 0;
+const RECIPIENT_ADD: u64 = 1;
+const RECIPIENT_REMOVE: u64 = 2;
 const CALL: u64 = 3;
+const CHANNEL_NAME_CHANGE: u64 = 4;
+const CHANNEL_ICON_CHANGE: u64 = 5;
 const PINNED: u64 = 6;
 const MEMBER_JOIN: u64 = 7;
 const THREAD_CREATED: u64 = 18;
@@ -44,7 +48,7 @@ const FORWARD: u64 = 1;
 const USER_INSTALL: &str = "1";
 
 /// The message flag that hides its embeds.
-const SUPPRESS_EMBEDS: u64 = 1 << 2;
+pub const SUPPRESS_EMBEDS: u64 = 1 << 2;
 /// The message flag of an app's answer only the person who used the app
 /// sees, which Discord keeps out of the channel's history.
 pub const EPHEMERAL: u64 = 1 << 6;
@@ -85,6 +89,20 @@ pub(crate) const IS_SPOILER: u64 = 1 << 3;
 /// The flag of an attachment, or an embed's picture, that moves.
 const IS_ANIMATED: u64 = 1 << 5;
 
+/// Whether an attached file plays as sound where it shows, as Discord's
+/// client plays it: by its name, unless it has a picture's width and
+/// height.
+fn plays_as_audio(name: &str, sized: bool) -> bool {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    !sized
+        && matches!(
+            extension.as_deref(),
+            Some("mp3" | "m4a" | "ogg" | "opus" | "wav" | "flac")
+        )
+}
+
 /// Whether an attachment or an embed's picture moves: Discord marks it
 /// animated, or it's a GIF.
 pub(crate) fn animated(media: &Value) -> bool {
@@ -113,6 +131,9 @@ pub struct Page {
 pub struct Message {
     pub id: String,
     pub channel_id: String,
+    /// The server it is in, from `guild_id`, or none in a DM.
+    #[serde(default)]
+    pub guild_id: Option<String>,
     #[serde(default)]
     pub application_id: Option<String>,
     #[serde(default)]
@@ -166,6 +187,9 @@ pub struct Message {
     /// shows as its own.
     #[serde(default)]
     pub forwarded: bool,
+    /// Where a forwarded message came from, from its `message_reference`.
+    #[serde(default)]
+    pub forward_origin: Option<ForwardOrigin>,
     /// Can be forwarded, as Discord's client decides from the message
     /// alone: written, and without a poll, a call or an activity.
     #[serde(default)]
@@ -195,6 +219,22 @@ pub struct Message {
     /// What a voice message's recording, its first attachment, sounds like.
     #[serde(default)]
     pub voice: Option<VoiceMessage>,
+}
+
+/// Where a forwarded message came from, from its `message_reference`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForwardOrigin {
+    /// The server the original message was sent in; `None` for a DM.
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    /// The channel or DM the original message was sent in.
+    pub channel_id: String,
+    /// The original message's id.
+    pub message_id: String,
+    /// When the original message was sent, from its id, in seconds since
+    /// the Unix epoch.
+    #[serde(default)]
+    pub timestamp: u64,
 }
 
 /// The interaction an app's message answers, from its
@@ -467,6 +507,9 @@ pub struct Attachment {
     /// attached video, or a link's through the media proxy.
     #[serde(default)]
     pub video_url: Option<String>,
+    /// A sound file, such as an MP3, that plays in its card, from `url`.
+    #[serde(default)]
+    pub audio: bool,
     /// The address a GIF or moving picture linked on its own was sent as,
     /// which Discord's client keeps it among the favourites by: a GIF's page,
     /// or the picture's own address.
@@ -476,6 +519,10 @@ pub struct Attachment {
     #[serde(default)]
     pub animated: bool,
     pub shown: Shown,
+    /// Came from one of the message's embeds (such as a linked image or GIF),
+    /// rather than an uploaded attachment, so suppressing embeds removes it.
+    #[serde(default)]
+    pub from_embed: bool,
     /// Marked as a spoiler: by a name starting `SPOILER_`, or by its flags.
     pub spoiler: bool,
     /// Its alt text, which a screen reader reads in place of the picture.
@@ -508,6 +555,8 @@ pub struct Reaction {
     pub key: String,
     /// What Discord's API takes: the emoji itself, or `name:id`.
     pub emoji: String,
+    #[serde(default)]
+    pub animated: bool,
     pub count: usize,
     pub me: bool,
 }
@@ -543,6 +592,14 @@ impl Message {
         named || everyone || role
     }
 
+    /// Whether the timeline highlights it for `me`: as it calls on them,
+    /// or, being their own, as it names them, which Discord's client
+    /// highlights all the same though it never notifies of it.
+    pub fn highlights_me(&self, me: &str, marks: Option<&ServerMarks>) -> bool {
+        self.names_me(me, marks)
+            || (self.author_id == me && self.mentions.iter().any(|user| user == me))
+    }
+
     /// Whether it replies to a message of `me`'s, not being its own.
     pub fn replies_to(&self, me: &str) -> bool {
         self.author_id != me
@@ -562,7 +619,7 @@ impl Message {
     /// account's reaction counts once: adding it again, or removing it when
     /// it isn't there, changes nothing, as clicks faster than the gateway
     /// can bring such events.
-    pub fn react(&mut self, key: &str, emoji: &str, me: bool, added: bool) {
+    pub fn react(&mut self, key: &str, emoji: &str, animated: bool, me: bool, added: bool) {
         match self
             .reactions
             .iter()
@@ -570,6 +627,7 @@ impl Message {
         {
             Some(index) => {
                 let reaction = &mut self.reactions[index];
+                reaction.animated |= animated;
                 if me && reaction.me == added {
                     return;
                 }
@@ -587,6 +645,7 @@ impl Message {
             None if added => self.reactions.push(Reaction {
                 key: key.to_owned(),
                 emoji: emoji.to_owned(),
+                animated,
                 count: 1,
                 me,
             }),
@@ -701,6 +760,14 @@ pub enum Notice {
     ThreadStarted,
     Call,
     PollResult,
+    /// Its author added a recipient `(user id, display name)` to a group DM or thread.
+    RecipientAdd(Option<(String, String)>),
+    /// Its author left a group DM or thread, or removed `Some((user id, display name))`.
+    RecipientRemove(Option<(String, String)>),
+    /// Its author renamed a group DM or thread (empty when cleared).
+    ChannelNameChange(String),
+    /// Its author changed a group DM's icon.
+    ChannelIconChange,
 }
 
 /// A message object, from the API or the gateway. Kinds Yapfast doesn't show,
@@ -717,6 +784,7 @@ pub fn parse(value: &Value) -> Option<Message> {
         let mut message = parse(original)?;
         message.id = value["id"].as_str()?.into();
         message.channel_id = value["channel_id"].as_str().unwrap_or_default().into();
+        message.guild_id = value["guild_id"].as_str().map(str::to_owned);
         message.nonce = None;
         message.editable = false;
         message.forwardable = false;
@@ -725,8 +793,44 @@ pub fn parse(value: &Value) -> Option<Message> {
         message.thread = None;
         return Some(message);
     }
+    let recipient = matches!(kind, RECIPIENT_ADD | RECIPIENT_REMOVE)
+        .then(|| {
+            let user = value["mentions"].get(0)?;
+            let id = user["id"].as_str().filter(|id| !id.is_empty())?;
+            let name = ready::display_name(user).unwrap_or("Discord user");
+            Some((id.to_owned(), name.to_owned()))
+        })
+        .flatten();
+    let removed_recipient = recipient
+        .as_ref()
+        .filter(|(id, _)| Some(id.as_str()) != value["author"]["id"].as_str())
+        .cloned();
+    let renamed = (kind == CHANNEL_NAME_CHANGE).then(|| {
+        value["content"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    });
     let system = match kind {
         kind if written(kind) => None,
+        RECIPIENT_ADD => Some(match recipient.as_ref() {
+            Some((_, name)) => format!("added {name} to the group."),
+            None => "added someone to the group.".to_owned(),
+        }),
+        RECIPIENT_REMOVE => Some(match removed_recipient.as_ref() {
+            Some((_, name)) => format!("removed {name} from the group."),
+            None => "left the group.".to_owned(),
+        }),
+        CHANNEL_NAME_CHANGE => {
+            let name = renamed.as_deref().unwrap_or_default();
+            Some(if name.is_empty() {
+                "removed the custom group name.".to_owned()
+            } else {
+                format!("changed the group name: {name}.")
+            })
+        }
+        CHANNEL_ICON_CHANGE => Some("changed the group icon.".to_owned()),
         THREAD_CREATED => Some(format!(
             "started a thread: {}.",
             value["content"].as_str().unwrap_or_default()
@@ -757,6 +861,33 @@ pub fn parse(value: &Value) -> Option<Message> {
     let shown = match &value["message_snapshots"][0]["message"] {
         snapshot @ Value::Object(_) if forwarded => snapshot,
         _ => value,
+    };
+    let forward_origin = if forwarded {
+        let reference = &value["message_reference"];
+        match (
+            reference["channel_id"].as_str(),
+            reference["message_id"].as_str(),
+        ) {
+            (Some(channel_id), Some(message_id))
+                if !channel_id.is_empty() && !message_id.is_empty() =>
+            {
+                // Discord's client dates the original by its id, not by
+                // the snapshot's timestamp.
+                let timestamp = snowflake_ms(message_id) / 1000;
+                Some(ForwardOrigin {
+                    guild_id: reference["guild_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
+                    channel_id: channel_id.to_owned(),
+                    message_id: message_id.to_owned(),
+                    timestamp,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
     };
     // `null` says the original was deleted; no field at all says nothing.
     // An app's answer to a command used on a message quotes that message,
@@ -793,6 +924,8 @@ pub fn parse(value: &Value) -> Option<Message> {
             let video = kind.starts_with("video/");
             let url: Arc<str> = attachment["url"].as_str()?.into();
             let name = attachment["filename"].as_str()?;
+            let sized = attachment["width"].as_u64().unwrap_or_default() > 0
+                && attachment["height"].as_u64().unwrap_or_default() > 0;
             Some(Attachment {
                 name: name.into(),
                 size: attachment["size"].as_u64(),
@@ -810,11 +943,13 @@ pub fn parse(value: &Value) -> Option<Message> {
                     .then(|| scaled_url(attachment, VIEW_WIDTH, VIEW_HEIGHT, true))
                     .flatten(),
                 video_url: video.then(|| url.to_string()),
+                audio: plays_as_audio(name, sized),
                 link_url: None,
                 animated: image && animated(attachment),
                 url,
                 still_url: None,
                 shown: Shown::Message,
+                from_embed: false,
                 spoiler: name.starts_with("SPOILER_")
                     || attachment["flags"].as_u64().unwrap_or_default() & IS_SPOILER != 0,
                 description: alt_text(&attachment["description"]),
@@ -826,10 +961,11 @@ pub fn parse(value: &Value) -> Option<Message> {
         .into_iter()
         .flatten()
         .filter_map(|reaction| {
-            let (key, emoji) = emoji(&reaction["emoji"])?;
+            let (key, emoji, animated) = emoji(&reaction["emoji"])?;
             Some(Reaction {
                 key,
                 emoji,
+                animated,
                 count: reaction["count"].as_u64().unwrap_or(1) as usize,
                 me: reaction["me"].as_bool().unwrap_or(false),
             })
@@ -876,9 +1012,11 @@ pub fn parse(value: &Value) -> Option<Message> {
             view_url: Some(url),
             still_url: None,
             video_url: None,
+            audio: false,
             link_url: None,
             animated: false,
             shown: Shown::Sticker,
+            from_embed: false,
             spoiler: false,
             description: None,
         });
@@ -887,6 +1025,7 @@ pub fn parse(value: &Value) -> Option<Message> {
     Some(Message {
         id: value["id"].as_str()?.into(),
         channel_id: value["channel_id"].as_str().unwrap_or_default().into(),
+        guild_id: value["guild_id"].as_str().map(str::to_owned),
         application_id: value["application_id"].as_str().map(str::to_owned),
         flags: value["flags"].as_u64().unwrap_or_default(),
         nonce: match &value["nonce"] {
@@ -908,6 +1047,10 @@ pub fn parse(value: &Value) -> Option<Message> {
             THREAD_CREATED => Some(Notice::ThreadStarted),
             CALL => Some(Notice::Call),
             POLL_RESULT => Some(Notice::PollResult),
+            RECIPIENT_ADD => Some(Notice::RecipientAdd(recipient)),
+            RECIPIENT_REMOVE => Some(Notice::RecipientRemove(removed_recipient)),
+            CHANNEL_NAME_CHANGE => Some(Notice::ChannelNameChange(renamed.unwrap_or_default())),
+            CHANNEL_ICON_CHANGE => Some(Notice::ChannelIconChange),
             _ => None,
         }),
         system,
@@ -941,6 +1084,7 @@ pub fn parse(value: &Value) -> Option<Message> {
         },
         pinned: value["pinned"].as_bool().unwrap_or(false),
         forwarded,
+        forward_origin,
         forwardable: written(kind)
             && value["flags"].as_u64().unwrap_or_default() & !FORWARDABLE_FLAGS == 0
             && [
@@ -952,7 +1096,10 @@ pub fn parse(value: &Value) -> Option<Message> {
             ]
             .iter()
             .all(|field| value[*field].is_null()),
-        undeletable: kind == CALL,
+        undeletable: matches!(
+            kind,
+            CALL | RECIPIENT_ADD | RECIPIENT_REMOVE | CHANNEL_NAME_CHANGE | CHANNEL_ICON_CHANGE
+        ),
         invoker: invoker(&value["interaction_metadata"]),
         interaction,
         poll: Poll::of(&shown["poll"]),
@@ -1161,12 +1308,17 @@ pub fn custom_emoji(content: &str) -> Vec<CustomEmoji> {
     found
 }
 
-/// A reaction's emoji object as Yapfast's key and the API's form.
-pub fn emoji(emoji: &Value) -> Option<(String, String)> {
+/// A reaction's emoji object as Yapfast's key, the API's form, and whether it
+/// is animated.
+pub fn emoji(emoji: &Value) -> Option<(String, String, bool)> {
     let name = emoji["name"].as_str()?;
     Some(match emoji["id"].as_str() {
-        Some(id) => (format!(":{name}:"), format!("{name}:{id}")),
-        None => (name.to_owned(), name.to_owned()),
+        Some(id) => (
+            format!(":{name}:"),
+            format!("{name}:{id}"),
+            emoji["animated"].as_bool().unwrap_or(false),
+        ),
+        None => (name.to_owned(), name.to_owned(), false),
     })
 }
 
@@ -1793,10 +1945,10 @@ impl Names {
             learned |= changed(&mut self.member_styles, key, Style::parse(style));
         }
         // Present when known, null when they aren't timed out; a time past
-        // is a timeout that ended.
+        // is a timeout that ended. A moderator's messages show it.
         if let Some(until) = member.get("communication_disabled_until") {
             let until = until.as_str().and_then(iso_ms);
-            changed(&mut self.timeouts, key, until);
+            learned |= changed(&mut self.timeouts, key, until);
         }
         // Present when known, null when they don't boost it.
         if let Some(since) = member.get("premium_since") {
@@ -1812,6 +1964,30 @@ impl Names {
         }
         self.members.insert(key);
         self.version += u64::from(known && learned);
+    }
+
+    /// Applies a confirmed role change to a member whose roles are known.
+    pub(crate) fn change_member_role(
+        &mut self,
+        guild: &str,
+        user: &str,
+        role: &str,
+        add: bool,
+    ) -> bool {
+        let Some(held) = member_key(guild, user).and_then(|key| self.roles.get_mut(&key)) else {
+            return false;
+        };
+        if held.iter().any(|known| known == role) == add {
+            return false;
+        }
+        *held = held
+            .iter()
+            .filter(|known| known.as_str() != role)
+            .cloned()
+            .chain(add.then(|| role.to_owned()))
+            .collect();
+        self.version += 1;
+        true
     }
 
     /// Forgets what's known of someone as a member of a server they left,
@@ -1942,6 +2118,15 @@ impl Names {
             .collect();
         found.sort();
         found.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// The known user whose username is `username`, any letter case, as a
+    /// search's `from:` names them.
+    pub fn user_called(&self, username: &str) -> Option<String> {
+        self.usernames
+            .iter()
+            .find(|(_, known)| known.eq_ignore_ascii_case(username))
+            .map(|(user, _)| user.to_string())
     }
 
     /// A user's display name or username, outside any server.
@@ -2437,6 +2622,85 @@ mod tests {
     }
 
     #[test]
+    fn parses_group_dm_system_notices() {
+        let added = parse(&json!({
+            "id": "10", "channel_id": "9", "type": 1, "content": "",
+            "author": {"id": "2", "username": "bob", "global_name": "Bob"},
+            "mentions": [{"id": "3", "username": "cara", "global_name": "Cara"}],
+        }))
+        .unwrap();
+        assert_eq!(added.system.as_deref(), Some("added Cara to the group."));
+        assert_eq!(
+            added.notice,
+            Some(Notice::RecipientAdd(Some(("3".into(), "Cara".into()))))
+        );
+        assert!(added.undeletable);
+
+        let left = parse(&json!({
+            "id": "11", "channel_id": "9", "type": 2, "content": "",
+            "author": {"id": "3", "username": "cara"},
+            "mentions": [{"id": "3", "username": "cara"}],
+        }))
+        .unwrap();
+        assert_eq!(left.system.as_deref(), Some("left the group."));
+        assert_eq!(left.notice, Some(Notice::RecipientRemove(None)));
+        assert!(left.undeletable);
+
+        let removed = parse(&json!({
+            "id": "12", "channel_id": "9", "type": 2, "content": "",
+            "author": {"id": "2", "username": "bob"},
+            "mentions": [{"id": "3", "username": "cara", "global_name": "Cara"}],
+        }))
+        .unwrap();
+        assert_eq!(
+            removed.system.as_deref(),
+            Some("removed Cara from the group.")
+        );
+        assert_eq!(
+            removed.notice,
+            Some(Notice::RecipientRemove(Some(("3".into(), "Cara".into()))))
+        );
+
+        let renamed = parse(&json!({
+            "id": "13", "channel_id": "9", "type": 4, "content": "coup d'état",
+            "author": {"id": "2", "username": "bob"},
+        }))
+        .unwrap();
+        assert_eq!(
+            renamed.system.as_deref(),
+            Some("changed the group name: coup d'état.")
+        );
+        assert_eq!(
+            renamed.notice,
+            Some(Notice::ChannelNameChange("coup d'état".into()))
+        );
+        assert!(renamed.undeletable);
+
+        let cleared = parse(&json!({
+            "id": "14", "channel_id": "9", "type": 4, "content": "",
+            "author": {"id": "2", "username": "bob"},
+        }))
+        .unwrap();
+        assert_eq!(
+            cleared.system.as_deref(),
+            Some("removed the custom group name.")
+        );
+        assert_eq!(
+            cleared.notice,
+            Some(Notice::ChannelNameChange(String::new()))
+        );
+
+        let icon = parse(&json!({
+            "id": "15", "channel_id": "9", "type": 5, "content": "",
+            "author": {"id": "2", "username": "bob"},
+        }))
+        .unwrap();
+        assert_eq!(icon.system.as_deref(), Some("changed the group icon."));
+        assert_eq!(icon.notice, Some(Notice::ChannelIconChange));
+        assert!(icon.undeletable);
+    }
+
+    #[test]
     fn links_threads_and_shows_a_threads_first_message() {
         let started = parse(&json!({"id": "500", "type": 0, "channel_id": "11",
             "author": {"id": "2", "username": "bob"}, "content": "Who's in?",
@@ -2620,6 +2884,28 @@ mod tests {
     }
 
     #[test]
+    fn sound_files_play_by_their_names() {
+        let file = |name: &str, sized: bool| {
+            let mut file =
+                json!({"filename": name, "size": 1, "url": format!("https://cdn/{name}")});
+            if sized {
+                file["width"] = json!(640);
+                file["height"] = json!(360);
+            }
+            file
+        };
+        let message = parse(&json!({
+            "id": "1", "channel_id": "2", "author": {"id": "3", "username": "ann"},
+            "content": "",
+            "attachments": [file("song.MP3", false), file("take.wav", false),
+                            file("loop.ogg", false), file("film.ogg", true), file("notes.txt", false)],
+        }))
+        .unwrap();
+        let audio: Vec<_> = message.attachments.iter().map(|a| a.audio).collect();
+        assert_eq!(audio, [true, true, true, false, false]);
+    }
+
+    #[test]
     fn parses_replies_attachments_and_reactions() {
         let message = parse(&json!({
             "id": "1300000000000000000",
@@ -2636,7 +2922,7 @@ mod tests {
                 "proxy_url": "https://media/clip.mp4", "width": 1920, "height": 1080}],
             "reactions": [
                 {"emoji": {"id": null, "name": "👍"}, "count": 2, "me": true},
-                {"emoji": {"id": "5", "name": "pog"}, "count": 1, "me": false},
+                {"emoji": {"id": "5", "name": "pog", "animated": true}, "count": 1, "me": false},
             ],
         }))
         .unwrap();
@@ -2673,35 +2959,38 @@ mod tests {
         assert_eq!(message.attachments[0].video_url, None);
         assert_eq!(message.reactions[1].key, ":pog:");
         assert_eq!(message.reactions[1].emoji, "pog:5");
+        assert!(message.reactions[1].animated);
         assert_eq!(message.timestamp(), 1_730_014_552);
 
         let mut message = message;
-        message.react("👍", "👍", true, false);
+        message.react("👍", "👍", false, true, false);
         assert_eq!(
             (message.reactions[0].count, message.reactions[0].me),
             (1, false)
         );
-        message.react("pog", "pog:5", false, false);
-        message.react(":pog:", "pog:5", false, false);
+        message.react("pog", "pog:5", true, false, false);
+        message.react(":pog:", "pog:5", true, false, false);
         assert_eq!(message.reactions.len(), 1);
 
         // This account's reaction counts once, however often the gateway
         // says it was added or removed.
-        message.react("👍", "👍", true, true);
-        message.react("👍", "👍", true, true);
+        message.react("👍", "👍", false, true, true);
+        message.react("👍", "👍", false, true, true);
         assert_eq!(
             (message.reactions[0].count, message.reactions[0].me),
             (2, true)
         );
-        message.react("👍", "👍", true, false);
-        message.react("👍", "👍", true, false);
+        message.react("👍", "👍", false, true, false);
+        message.react("👍", "👍", false, true, false);
         assert_eq!(
             (message.reactions[0].count, message.reactions[0].me),
             (1, false)
         );
-        // Others' still count each time.
-        message.react("👍", "👍", false, true);
+        // Others' still count each time, and live animated custom reactions keep animated.
+        message.react("👍", "👍", false, false, true);
         assert_eq!(message.reactions[0].count, 2);
+        message.react(":party:", "party:7", true, false, true);
+        assert!(message.reactions[1].animated);
 
         assert!(parse(&json!({"id": "1", "type": 8, "author": {"id": "1"}})).is_none());
         let deleted = parse(
@@ -2740,12 +3029,42 @@ mod tests {
         }))
         .unwrap();
         assert!(message.forwarded && !message.editable);
+        assert_eq!(
+            message.forward_origin,
+            Some(ForwardOrigin {
+                guild_id: Some("10".into()),
+                channel_id: "12".into(),
+                message_id: "9".into(),
+                timestamp: snowflake_ms("9") / 1000,
+            })
+        );
         assert_eq!(message.content, "look");
         assert_eq!(
             message.attachments[0].video_url.as_deref(),
             Some("https://cdn/clip.mp4")
         );
         assert_eq!(message.attachments[1].shown, Shown::Sticker);
+
+        // A forward from a DM has no guild_id.
+        let dm_forward = parse(&json!({
+            "id": "1300000000000000001",
+            "channel_id": "11",
+            "type": 0,
+            "content": "",
+            "author": {"id": "1", "username": "me"},
+            "message_reference": {"type": 1, "channel_id": "55", "message_id": "1300000000000000000"},
+            "message_snapshots": [{"message": {"type": 0, "content": "from dm"}}],
+        }))
+        .unwrap();
+        assert_eq!(
+            dm_forward.forward_origin,
+            Some(ForwardOrigin {
+                guild_id: None,
+                channel_id: "55".into(),
+                message_id: "1300000000000000000".into(),
+                timestamp: snowflake_ms("1300000000000000000") / 1000,
+            })
+        );
 
         // A reply's reference has the default type, so it shows its own content.
         let reply = parse(&json!({
@@ -2755,6 +3074,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!reply.forwarded);
+        assert!(reply.forward_origin.is_none());
         assert_eq!(reply.content, "mine");
     }
 
@@ -3554,6 +3874,12 @@ mod tests {
         let own = message(json!({"author": {"id": "1", "username": "alice"},
             "mention_everyone": true}));
         assert!(!own.mentions_me(me, Some(&server)));
+        assert!(!own.highlights_me(me, Some(&server)));
+        // Naming herself, it's highlighted though it doesn't call on her.
+        let named = message(json!({"author": {"id": "1", "username": "alice"},
+            "mentions": [{"id": "1", "username": "alice"}], "content": "<@1>"}));
+        assert!(!named.mentions_me(me, Some(&server)));
+        assert!(named.highlights_me(me, Some(&server)));
         // A DM has no server: @everyone means nothing there.
         assert!(!message(json!({"mention_everyone": true})).mentions_me(me, None));
     }
@@ -3656,5 +3982,52 @@ mod tests {
         assert_eq!(ago(-90 * day), "in 3 months");
         assert_eq!(ago(320 * day), "a year ago");
         assert_eq!(ago(3 * 365 * day), "3 years ago");
+    }
+
+    #[test]
+    fn replies_preserve_static_and_animated_custom_emoji_markup() {
+        let message = parse(&json!({
+            "id": "1300000000000000010",
+            "channel_id": "11",
+            "type": 19,
+            "content": "replying",
+            "author": {"id": "1", "username": "me"},
+            "referenced_message": {
+                "id": "1300000000000000001",
+                "author": {"id": "2", "username": "desu"},
+                "content": "<:AMkiss:123> and <a:party:7>",
+            },
+        }))
+        .unwrap();
+        let Some(Reply::Message { content, .. }) = message.reply else {
+            panic!("expected reply message");
+        };
+        assert_eq!(content, "<:AMkiss:123> and <a:party:7>");
+        assert_eq!(
+            custom_emoji(&content),
+            [
+                CustomEmoji {
+                    name: "AMkiss".into(),
+                    id: "123".into(),
+                    animated: false,
+                },
+                CustomEmoji {
+                    name: "party".into(),
+                    id: "7".into(),
+                    animated: true,
+                },
+            ]
+        );
+        let original = Message {
+            id: "42".into(),
+            author_id: "2".into(),
+            author: "desu".into(),
+            content,
+            ..Default::default()
+        };
+        assert!(matches!(
+            Reply::quoting(&original),
+            Reply::Message { content, .. } if content == "<:AMkiss:123> and <a:party:7>"
+        ));
     }
 }

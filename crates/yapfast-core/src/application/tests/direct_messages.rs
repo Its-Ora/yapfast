@@ -282,6 +282,7 @@ fn discord_friends_are_listed_and_messaged() {
         presence,
         activity: None,
         activities: Default::default(),
+        style: None,
     };
     let snapshot = |dms: &[(&str, &str)]| Snapshot {
         status: Status::Online,
@@ -313,7 +314,15 @@ fn discord_friends_are_listed_and_messaged() {
         ..Default::default()
     };
     let mut app = Application::default();
-    app.apply(discord_event(snapshot(&[("30", "2")])));
+    let effects = app.apply(discord_event(snapshot(&[("30", "2")])));
+    assert_eq!(app.state.dm_screen, Some(DmScreen::Friends));
+    assert_eq!(app.state.selected, None);
+    assert!(
+        app.state
+            .rooms
+            .iter()
+            .any(|room| room.id == "discord:@me:30")
+    );
     assert_eq!(
         app.state.friends[0],
         chat::Friend {
@@ -326,10 +335,9 @@ fn discord_friends_are_listed_and_messaged() {
             activity: Some("making tea".into()),
             activities: Default::default(),
             since: Some(1_788_253_200_000),
+            style: None,
         }
     );
-    let effects = app.dispatch(Action::OpenDmScreen(DmScreen::Friends));
-    assert_eq!(app.state.selected, None);
     assert!(
         !effects.iter().any(|effect| matches!(
             effect,
@@ -359,6 +367,7 @@ fn discord_friends_are_listed_and_messaged() {
 
     // A friend with a DM opens it; one without has it started.
     app.dispatch(Action::MessagePerson("2".into()));
+    app.apply(discord_event(snapshot(&[("30", "2")])));
     assert_eq!(app.state.selected.as_deref(), Some("discord:@me:30"));
     assert_eq!(app.state.dm_screen, None);
     app.dispatch(Action::OpenDmScreen(DmScreen::Friends));
@@ -534,6 +543,7 @@ fn discord_dms(extra: Vec<yapfast_discord::service::Conversation>) -> Applicatio
         presence: None,
         activity: None,
         activities: Default::default(),
+        style: None,
     };
     let mut conversations = vec![
         Conversation {
@@ -578,7 +588,16 @@ fn leaving_a_group_dm_asks_first_and_may_tell_no_one() {
     // After muting, as in Discord's menu; a one-to-one DM closes instead.
     assert_eq!(
         app.state.menu_choices(&group),
-        [Pin, Call, Mute, LeaveGroup, CopyLink, CopyId]
+        [
+            Pin,
+            AddFavorite,
+            Call,
+            EditGroup,
+            Mute,
+            LeaveGroup,
+            CopyLink,
+            CopyId
+        ]
     );
     assert!(
         !app.state
@@ -648,6 +667,101 @@ fn leaving_a_group_dm_asks_first_and_may_tell_no_one() {
 
 #[test]
 #[cfg(feature = "discord")]
+fn peeking_at_a_dm_neither_opens_nor_reads_it() {
+    use yapfast_discord::service::Conversation;
+    let mut app = discord_dms(vec![Conversation {
+        id: "32".into(),
+        name: "Ben".into(),
+        person: Some("3".into()),
+        people: 2,
+        unread: true,
+        mentions: 2,
+        ..Default::default()
+    }]);
+    let (open, peeked) = ("discord:@me:30".to_owned(), "discord:@me:32".to_owned());
+    app.dispatch(Action::SelectRoom(open.clone()));
+    app.dispatch(Action::Reading(true));
+    let unread = |app: &Application| {
+        let room = app
+            .state
+            .rooms
+            .iter()
+            .find(|room| room.id == peeked)
+            .unwrap();
+        (room.unread, room.mentions)
+    };
+    let before = unread(&app);
+    assert_eq!(before.1, 2);
+    // Only the messages are asked for: nothing opens, and nothing is read.
+    assert!(matches!(
+        app.dispatch(Action::Peek(Some(peeked.clone()))).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::Peek { room }))] if *room == peeked
+    ));
+    assert_eq!(
+        app.state.peek.as_ref().unwrap().messages,
+        None,
+        "on their way"
+    );
+    assert!(
+        app.dispatch(Action::Peek(Some(peeked.clone()))).is_empty(),
+        "asked for once"
+    );
+    let effects = app.apply(Event::Peeked {
+        room: peeked.clone(),
+        result: Ok(vec![message("d:8", false), message("d:9", false)]),
+    });
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Backend(Command::MarkRead { .. } | Command::Open(_))
+        )),
+        "nothing opens or reads"
+    );
+    let shown = app.state.peek.as_ref().unwrap().messages.clone();
+    assert_eq!(shown.unwrap().unwrap()[1].item, "d:9");
+    assert_eq!(app.state.selected.as_deref(), Some(open.as_str()));
+    assert!(
+        app.state
+            .messages
+            .iter()
+            .all(|message| message.item != "d:9")
+    );
+    // Reading the open DM meanwhile reads only it.
+    let effects = app.dispatch(Action::Reading(true));
+    assert!(
+        !effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Backend(Command::MarkRead { room, .. }) if *room == peeked
+        )),
+        "the DM peeked at isn't read"
+    );
+    assert_eq!(unread(&app), before, "still unread, its mentions counted");
+
+    // Closing it lets go of its messages; ones still on their way go too.
+    app.dispatch(Action::Peek(None));
+    assert!(app.state.peek.is_none());
+    app.apply(Event::Peeked {
+        room: peeked.clone(),
+        result: Ok(vec![message("d:9", false)]),
+    });
+    assert!(app.state.peek.is_none());
+    // Only a Discord room is asked for, and not a forum.
+    assert!(
+        app.dispatch(Action::Peek(Some("!m:example.org".into())))
+            .is_empty()
+    );
+    assert!(app.state.peek.is_none());
+    let mut forum = ChatRoom::clone(&app.state.rooms[0]);
+    forum.forum = true;
+    let id = forum.id.clone();
+    app.state.rooms.push(Arc::new(forum));
+    assert!(app.dispatch(Action::Peek(Some(id))).is_empty());
+    assert!(app.state.peek.is_none());
+    assert_eq!(unread(&app), before);
+}
+
+#[test]
+#[cfg(feature = "discord")]
 fn a_dms_pins_load_when_shown_and_close_with_the_conversation() {
     let mut app = discord_dms(vec![]);
     let dm = "discord:@me:30".to_owned();
@@ -693,23 +807,51 @@ fn a_dm_search_loads_its_results_a_page_at_a_time() {
     app.dispatch(Action::SelectRoom(dm.clone()));
     assert!(matches!(
         app.dispatch(Action::Search("  trip ".into())).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::Search { place, query, offset: 0 }))]
-            if *place == dm && query == "trip"
+        [Effect::Backend(Command::Discord(DiscordCommand::Search {
+            place,
+            query,
+            sort: chat::SearchSort::Newest,
+            offset: 0,
+        }))] if *place == dm && query == "trip"
     ));
     let page = |from: u32, count: u32| -> Vec<chat::SearchHit> {
         (from..from + count)
             .map(|n| chat::SearchHit {
                 room: dm.clone(),
                 message: message(&format!("d:{n}"), false),
+                thread: None,
             })
             .collect()
     };
-    let found = |query: &str, offset: u32, result| Event::Found {
-        place: dm.clone(),
-        query: query.into(),
-        offset,
-        result,
+    let found_in =
+        |sort, query: &str, offset: u32, result: Result<(u32, Vec<chat::SearchHit>), String>| {
+            Event::Found {
+                place: dm.clone(),
+                query: query.into(),
+                sort,
+                offset,
+                result: result.map(|(total, hits)| chat::Searched::Page {
+                    total,
+                    hits,
+                    words: "trip".into(),
+                    indexing_older: false,
+                }),
+            }
+        };
+    let found = |query: &str, offset: u32, result| {
+        found_in(chat::SearchSort::Newest, query, offset, result)
     };
+    // While Discord indexes the DM, the search goes on, then shows that.
+    let indexing = |again| Event::Found {
+        place: dm.clone(),
+        query: "trip".into(),
+        sort: chat::SearchSort::Newest,
+        offset: 0,
+        result: Ok(chat::Searched::Indexing { again }),
+    };
+    app.apply(indexing(true));
+    let search = app.state.search.as_ref().unwrap();
+    assert!(search.indexing && search.loading);
     app.apply(found("old", 0, Ok((1, page(0, 1)))));
     assert!(
         app.state.search.as_ref().unwrap().results.is_empty(),
@@ -717,39 +859,92 @@ fn a_dm_search_loads_its_results_a_page_at_a_time() {
     );
     app.apply(found("trip", 0, Ok((30, page(0, 25)))));
     let search = app.state.search.as_ref().unwrap();
-    assert!(!search.loading && search.more());
-    assert_eq!((search.total, search.results.len()), (30, 25));
+    assert!(!search.loading && !search.indexing);
+    assert_eq!(
+        (search.total, search.results.len(), search.pages()),
+        (30, 25, 2)
+    );
+    assert_eq!(search.words, "trip");
 
+    // Pages replace each other, one asked for at a time.
     assert!(matches!(
-        app.dispatch(Action::MoreResults).as_slice(),
+        app.dispatch(Action::SearchPage(1)).as_slice(),
         [Effect::Backend(Command::Discord(DiscordCommand::Search {
             offset: 25,
             ..
         }))]
     ));
     assert!(
-        app.dispatch(Action::MoreResults).is_empty(),
+        app.dispatch(Action::SearchPage(0)).is_empty(),
         "one page at a time"
     );
-    // A message sent meanwhile moves one already shown onto the next page.
-    app.apply(found("trip", 25, Ok((51, page(24, 25)))));
-    let search = app.state.search.as_ref().unwrap();
-    assert_eq!(search.results.len(), 49, "each result shows once");
-    assert!(search.more());
-    app.dispatch(Action::MoreResults);
-    app.apply(found("trip", 50, Err("Discord is busy.".into())));
+    app.apply(found("trip", 25, Err("Discord is busy.".into())));
     let search = app.state.search.as_ref().unwrap();
     assert_eq!(search.error.as_deref(), Some("Discord is busy."));
-    assert_eq!(search.results.len(), 49, "a failed page keeps those found");
-    app.dispatch(Action::MoreResults);
-    app.apply(found("trip", 50, Ok((51, page(49, 2)))));
+    app.dispatch(Action::SearchPage(1));
+    app.apply(found("trip", 25, Ok((30, page(25, 5)))));
+    let search = app.state.search.as_ref().unwrap();
+    assert_eq!((search.page, search.results.len()), (1, 5));
+    assert!(search.error.is_none());
     assert!(
-        !app.state.search.as_ref().unwrap().more(),
-        "all 51 are there"
+        app.dispatch(Action::SearchPage(2)).is_empty(),
+        "no third page"
     );
 
+    // Another order starts again from the first page; the same order does
+    // nothing.
+    assert!(
+        app.dispatch(Action::SearchSort(chat::SearchSort::Newest))
+            .is_empty()
+    );
+    assert!(matches!(
+        app.dispatch(Action::SearchSort(chat::SearchSort::Oldest))
+            .as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::Search {
+            sort: chat::SearchSort::Oldest,
+            offset: 0,
+            ..
+        }))]
+    ));
+    app.apply(found("trip", 0, Ok((30, page(0, 25)))));
+    assert!(
+        app.state.search.as_ref().unwrap().loading,
+        "the newest page came late"
+    );
+    app.apply(found_in(
+        chat::SearchSort::Oldest,
+        "trip",
+        0,
+        Ok((30, page(5, 25))),
+    ));
+    let search = app.state.search.as_ref().unwrap();
+    assert_eq!(
+        (search.page, search.results[0].message.item.as_str()),
+        (0, "d:5")
+    );
+    // A search from the box is the newest first again, and keeps its
+    // count meanwhile only in the same order.
+    app.dispatch(Action::Search("trip".into()));
+    let search = app.state.search.as_ref().unwrap();
+    assert_eq!((search.sort, search.total), (chat::SearchSort::Newest, 0));
+    app.apply(found("trip", 0, Ok((30, page(0, 25)))));
+    app.dispatch(Action::Search("trip".into()));
+    assert_eq!(app.state.search.as_ref().unwrap().total, 30);
+    app.dispatch(Action::ShowHiddenResults(true));
+    assert!(app.state.search.as_ref().unwrap().show_hidden);
+
+    // A box holding only keys asks nothing, so nothing changes, as in
+    // Discord's.
+    assert!(app.dispatch(Action::Search("from: has:".into())).is_empty());
+    assert_eq!(app.state.search.as_ref().unwrap().query, "trip");
     app.dispatch(Action::Search(" ".into()));
     assert!(app.state.search.is_none(), "an empty search ends it");
+
+    // Discord stopped being asked while it indexes: the search shows that.
+    app.dispatch(Action::Search("trip".into()));
+    app.apply(indexing(false));
+    let search = app.state.search.as_ref().unwrap();
+    assert!(search.indexing && !search.loading && search.results.is_empty());
 }
 
 #[test]
@@ -835,6 +1030,234 @@ fn friends_added_to_a_group_fill_it_to_ten() {
 
 #[test]
 #[cfg(feature = "discord")]
+fn editing_a_group_dm_sends_only_changed_fields_and_closes_on_success() {
+    let mut app = discord_dms(vec![]);
+    let group = "discord:@me:31".to_owned();
+
+    // A one-to-one DM has no Edit Group.
+    app.dispatch(Action::OpenGroupEdit("discord:@me:30".into()));
+    assert!(app.state.group_edit.is_none());
+
+    // A group without a name of its own starts with the field empty and
+    // its members' names suggested, as Discord's dialog has it; it opens
+    // from the group's menu without the group being open.
+    assert!(
+        app.state
+            .menu_choices(&group)
+            .contains(&MenuChoice::EditGroup)
+    );
+    app.dispatch(Action::OpenGroupEdit(group.clone()));
+    let edit = app.state.group_edit.as_ref().unwrap();
+    assert_eq!(edit.name, "");
+    assert_eq!(edit.placeholder, "Hikers");
+
+    // Saving with no changes closes without calling the backend.
+    assert!(app.dispatch(Action::SaveGroupEdit).is_empty());
+    assert!(app.state.group_edit.is_none());
+
+    // Renaming and picking an icon reads the image for preview, then dispatches EditGroupDm.
+    app.dispatch(Action::SelectRoom(group.clone()));
+    app.dispatch(Action::OpenGroupEdit(group.clone()));
+    app.dispatch(Action::GroupEditName("coup d'état".into()));
+    let icon_path = std::path::PathBuf::from("group.png");
+    assert!(matches!(
+        app.dispatch(Action::GroupEditIcon(Some(icon_path.clone()))).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::ReadGroupIcon(path)))]
+            if *path == icon_path
+    ));
+    assert!(app.state.group_edit.as_ref().unwrap().reading_icon);
+    let picked = chat::PickedPicture {
+        mime: "image/png",
+        data: vec![1, 2, 3].into(),
+        preview: std::sync::Arc::new(chat::Picture {
+            width: 1,
+            height: 1,
+            rgba: chat::Pixels::new(1, 1, vec![0; 4]),
+            animation: None,
+        }),
+    };
+    app.apply(Event::GroupIconRead(Ok(picked.clone())));
+    assert!(!app.state.group_edit.as_ref().unwrap().reading_icon);
+    assert!(matches!(
+        app.dispatch(Action::SaveGroupEdit).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::EditGroupDm {
+            room,
+            name: Some(name),
+            icon: Some(Some(icon)),
+        }))] if *room == group
+            && name == "coup d'état"
+            && icon.mime == picked.mime
+            && icon.data == picked.data
+    ));
+    assert!(app.state.group_edit.as_ref().unwrap().saving);
+
+    // An error keeps the editor open and surfaces the message.
+    app.apply(Event::GroupEdited(Err("nope".into())));
+    let edit = app.state.group_edit.as_ref().unwrap();
+    assert!(!edit.saving);
+    assert_eq!(edit.error.as_deref(), Some("nope"));
+
+    // A successful save closes the editor.
+    app.dispatch(Action::SaveGroupEdit);
+    app.apply(Event::GroupEdited(Ok(())));
+    assert!(app.state.group_edit.is_none());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn closing_edit_group_with_changes_asks_to_discard_them() {
+    let mut app = discord_dms(vec![]);
+    let group = "discord:@me:31".to_owned();
+    // Unchanged, it closes at once.
+    app.dispatch(Action::OpenGroupEdit(group.clone()));
+    app.dispatch(Action::CloseGroupEdit);
+    assert!(app.state.group_edit.is_none());
+
+    app.dispatch(Action::OpenGroupEdit(group));
+    app.dispatch(Action::GroupEditIcon(None));
+    app.dispatch(Action::CloseGroupEdit);
+    let edit = app.state.group_edit.as_ref().expect("it asks first");
+    assert!(edit.discarding);
+    app.dispatch(Action::KeepEditingGroup);
+    let edit = app.state.group_edit.as_ref().unwrap();
+    assert!(!edit.discarding);
+    assert!(matches!(edit.icon, Some(None)), "the change is kept");
+    app.dispatch(Action::CloseGroupEdit);
+    app.dispatch(Action::DiscardGroupEdit);
+    assert!(app.state.group_edit.is_none());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn emptying_a_group_name_of_its_own_clears_it() {
+    use yapfast_discord::service::Conversation;
+    let mut app = discord_dms(vec![Conversation {
+        id: "32".into(),
+        name: "Weekend".into(),
+        group: true,
+        named: true,
+        people: 3,
+        avatar: Some("weekend.png".into()),
+        ..Default::default()
+    }]);
+    let group = "discord:@me:32".to_owned();
+    app.dispatch(Action::OpenGroupEdit(group.clone()));
+    let edit = app.state.group_edit.as_ref().unwrap();
+    assert_eq!(edit.name, "Weekend");
+    assert_eq!(edit.placeholder, "");
+    assert!(edit.has_icon);
+    app.dispatch(Action::GroupEditName("  ".into()));
+    assert!(matches!(
+        app.dispatch(Action::SaveGroupEdit).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::EditGroupDm {
+            room,
+            name: Some(name),
+            icon: None,
+        }))] if *room == group && name.is_empty()
+    ));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn group_dm_owner_can_remove_members_and_transfer_ownership() {
+    use yapfast_discord::service::Conversation;
+    let member = |id: &str, name: &str| chat::ChatMember {
+        bot: false,
+        id: id.into(),
+        name: name.into(),
+        username: None,
+        role: chat::Role::Member,
+        avatar: None,
+        decoration: None,
+        nameplate: None,
+        style: None,
+        group: None,
+        presence: None,
+        color: None,
+        activity: None,
+        activities: Default::default(),
+        roles: Default::default(),
+        timed_out_until: None,
+        tag: None,
+        group_icon: None,
+        role_icon: None,
+        boosting_since: None,
+        color_end: None,
+    };
+    let mut app = discord_dms(vec![Conversation {
+        id: "32".into(),
+        name: "My Crew".into(),
+        group: true,
+        people: 3,
+        owner: Some("1".into()),
+        ..Default::default()
+    }]);
+    let group = "discord:@me:32".to_owned();
+    app.dispatch(Action::SelectRoom(group.clone()));
+    app.apply(Event::Members {
+        room: group.clone(),
+        members: Ok(vec![member("1", "Me"), member("2", "Bob")]),
+    });
+
+    // As owner, Bob's menu includes RemoveFromGroup and TransferGroupOwnership,
+    // while my own menu does not.
+    let choices = app.person_choices("2");
+    assert!(choices.contains(&MenuChoice::RemoveFromGroup));
+    assert!(choices.contains(&MenuChoice::TransferGroupOwnership));
+    let own_choices = app.person_choices("1");
+    assert!(!own_choices.contains(&MenuChoice::RemoveFromGroup));
+    assert!(!own_choices.contains(&MenuChoice::TransferGroupOwnership));
+
+    // Someone not in the group, such as one who wrote and left, has neither.
+    assert!(
+        !app.person_choices("3")
+            .contains(&MenuChoice::RemoveFromGroup)
+    );
+    assert!(
+        !app.person_choices("3")
+            .contains(&MenuChoice::TransferGroupOwnership)
+    );
+
+    // Remove From Group asks nothing first, as in Discord's client, and its
+    // failure shows as a notice.
+    assert!(matches!(
+        app.dispatch(Action::RemoveFromGroup("2".into())).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::RemoveFromGroup { room, user }))]
+            if *room == group && user == "2"
+    ));
+    assert!(app.state.person_dialog.is_none());
+    app.apply(Event::PersonSaved(Err(
+        "Could not remove them from the group: 403".into(),
+    )));
+    assert_eq!(
+        app.state.notice.as_deref(),
+        Some("Could not remove them from the group: 403")
+    );
+    assert!(app.dispatch(Action::RemoveFromGroup("3".into())).is_empty());
+
+    // Make Group Owner asks first, then dispatches the backend command.
+    app.dispatch(Action::AskPerson {
+        user: "2".into(),
+        ask: PersonAsk::TransferGroupOwnership,
+        location: "ContextMenu",
+    });
+    assert!(matches!(
+        app.dispatch(Action::AnswerPerson(String::new())).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::TransferGroupOwnership { room, user }))]
+            if *room == group && user == "2"
+    ));
+    app.apply(Event::PersonSaved(Ok(())));
+    assert!(app.state.person_dialog.is_none());
+
+    // In a group owned by someone else, those choices are hidden.
+    app.dispatch(Action::SelectRoom("discord:@me:31".into()));
+    let other_choices = app.person_choices("2");
+    assert!(!other_choices.contains(&MenuChoice::RemoveFromGroup));
+    assert!(!other_choices.contains(&MenuChoice::TransferGroupOwnership));
+}
+
+#[test]
+#[cfg(feature = "discord")]
 fn a_dm_search_closes_in_another_dm() {
     let mut app = discord_dms(vec![]);
     app.dispatch(Action::SelectRoom("discord:@me:30".into()));
@@ -842,4 +1265,57 @@ fn a_dm_search_closes_in_another_dm() {
     assert_eq!(app.state.search_place().as_deref(), Some("discord:@me:30"));
     app.dispatch(Action::SelectRoom("discord:@me:31".into()));
     assert!(app.state.search.is_none());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn group_dm_fallback_avatars_are_mapped_and_requested() {
+    use yapfast_discord::{
+        member_list::Presence as DiscordPresence,
+        service::{Conversation, GroupMemberAvatar},
+    };
+    let group = Conversation {
+        id: "60".into(),
+        name: "Escape Room".into(),
+        group: true,
+        people: 5,
+        presence: Some(DiscordPresence::Online),
+        group_avatars: Some([
+            GroupMemberAvatar {
+                id: "2".into(),
+                name: "Annie".into(),
+                avatar: "https://cdn.example/a2.png".into(),
+            },
+            GroupMemberAvatar {
+                id: "3".into(),
+                name: "Ben".into(),
+                avatar: "https://cdn.example/a3.png".into(),
+            },
+        ]),
+        ..Default::default()
+    };
+    let mut app = discord_dms(vec![group]);
+    let room = app
+        .state
+        .rooms
+        .iter()
+        .find(|room| room.id == "discord:@me:60")
+        .expect("group room");
+    assert_eq!(room.avatar, None);
+    assert_eq!(room.presence, Some(crate::chat::Presence::Online));
+    let pair = room.group_avatars.as_ref().expect("fallback pair");
+    assert_eq!(pair[0].avatar, "https://cdn.example/a2.png");
+    assert_eq!(pair[1].avatar, "https://cdn.example/a3.png");
+
+    let effects = app.dispatch(Action::SelectRoom("discord:@me:60".into()));
+    let asked: Vec<String> = effects
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Backend(Command::Discord(DiscordCommand::Pictures(urls))) => Some(urls),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(asked.iter().any(|url| url == "https://cdn.example/a2.png"));
+    assert!(asked.iter().any(|url| url == "https://cdn.example/a3.png"));
 }

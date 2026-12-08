@@ -46,7 +46,7 @@ never silently create a replacement device or reset its identity.
 The OS credential store holds the access token and a randomly generated SDK
 store password. Linux uses Secret Service; Windows uses Credential Manager.
 When Secret Service is unavailable at first sign-in, Linux uses private files
-and prints that storage notice. Directory permissions are 0700 and credential
+and logs that storage notice. Directory permissions are 0700 and credential
 files are 0600. The root and newly prepared store directories reject broad
 permissions. Final-path symbolic links are rejected for the root, metadata,
 credential files and newly prepared store directories. A saved keyring session
@@ -66,7 +66,10 @@ attachments and links, each file encrypted with XChaCha20-Poly1305
 (`crates/yapfast-discord/src/cache/sealed.rs`). The names of the messages'
 and profiles' files carry channel and user ids. Avatars, emoji and other
 pictures public on Discord's CDN are kept plain, as is the video playing,
-deleted once it stops. Unlinking deletes the files and the key.
+deleted once it stops. Unlinking deletes the files and the key. With several
+Discord accounts linked, each has its own entry in the credential store, and
+the files belong to the account in use: switching accounts empties them for the
+next, as another login's files read as empty.
 
 Writes use a private temporary file, flush its contents and replace the prior
 file. Store passwords are preserved separately from active login credentials.

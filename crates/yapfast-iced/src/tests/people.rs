@@ -16,7 +16,7 @@ use yapfast_core::{
     discord,
 };
 
-use super::{change, interact, last, preview, right_click, shows};
+use super::{change, clipboard_writes, interact, last, preview, right_click, shows};
 use crate::{
     app::{App, Message},
     friends, person_menu, profile,
@@ -57,6 +57,7 @@ fn friend(id: &str, name: &str, presence: Presence) -> Friend {
         activity: None,
         activities: Default::default(),
         since: None,
+        style: None,
     }
 }
 
@@ -141,8 +142,114 @@ fn the_friends_list_shows_those_around_or_all_and_its_search_narrows_it() {
     assert!(shows(&app, "No friend's name matches that."));
     // Back to those around, the search cleared.
     let _ = app.update(Message::Friends(friends::Event::Filter(String::new())));
-    let _ = app.update(Message::Friends(friends::Event::All(false)));
+    let _ = app.update(Message::Friends(friends::Event::Tab(friends::Tab::Online)));
     assert!(shows(&app, "Online \u{2014} 2"));
+}
+
+#[test]
+fn friends_blocked_tab_lists_filters_and_unblocks_accounts() {
+    use yapfast_core::chat::{Blocked, Command, DiscordCommand, RelationshipChange};
+
+    let (mut app, _folder) = preview();
+    change(&mut app, |state| {
+        state.preview = false;
+        state.account = Some("1".into());
+        state.discord_user = Some("1".into());
+        state.friends.clear();
+        state.discord_blocked = vec![
+            Blocked {
+                id: "20".into(),
+                name: "Mallory".into(),
+                username: Some("mallory_m".into()),
+                avatar: None,
+            },
+            Blocked {
+                id: "21".into(),
+                name: "Trent".into(),
+                username: None,
+                avatar: None,
+            },
+        ];
+    });
+    dm_screen(&mut app, DmScreen::Friends);
+    interact(&mut app, |ui| {
+        ui.click("Blocked").expect("the Blocked tab");
+    });
+    assert!(shows(&app, "Blocked \u{2014} 2"));
+    assert!(shows(&app, "Mallory") && shows(&app, "mallory_m"));
+    assert!(shows(&app, "Trent"));
+
+    let _ = app.update(Message::Friends(friends::Event::Filter("mallory_m".into())));
+    assert!(shows(&app, "Blocked \u{2014} 1"));
+    assert!(shows(&app, "Mallory") && !shows(&app, "Trent"));
+
+    app.client.sent.clear();
+    interact(&mut app, |ui| {
+        ui.click("Unblock").expect("Unblock button");
+    });
+    assert!(app.client.sent.iter().any(|command| matches!(
+        command,
+        Command::Discord(DiscordCommand::Relationship {
+            user,
+            change: RelationshipChange::Unblock,
+            ..
+        }) if user == "20"
+    )));
+
+    let _ = app.update(Message::Friends(friends::Event::Filter("nobody".into())));
+    assert!(shows(&app, "No blocked account matches that."));
+}
+
+#[test]
+fn settings_discord_lists_ignored_accounts_and_stops_ignoring() {
+    use yapfast_core::chat::{Blocked, Command, DiscordCommand, RelationshipChange};
+
+    let (mut app, _folder) = preview();
+    change(&mut app, |state| {
+        state.preview = false;
+        state.account = Some("1".into());
+        state.discord_linked = true;
+        state.discord_user = Some("1".into());
+        state.discord_ignored_list = (1..=12)
+            .map(|i| Blocked {
+                id: i.to_string(),
+                name: format!("Ignored {i:02}"),
+                username: Some(format!("ign_{i}")),
+                avatar: None,
+            })
+            .collect();
+    });
+    app.shell.frame.height = 2400.0;
+    crate::window_bar::fit_window(&mut app);
+    let _ = app.update(crate::app::settings(crate::settings::Event::Open(
+        crate::settings::Section::Discord,
+    )));
+    assert!(shows(&app, "Ignored accounts"));
+    assert!(shows(&app, "12 accounts"));
+    assert!(shows(&app, "Ignored 05"));
+    assert!(!shows(&app, "Ignored 06"));
+    // As Discord's client counts it: the next five, then the two left.
+    assert!(shows(&app, "See 5 more"));
+
+    interact(&mut app, |ui| {
+        ui.click("See 5 more").expect("See 5 more");
+    });
+    assert!(shows(&app, "Ignored 10"));
+    assert!(!shows(&app, "Ignored 11"));
+    assert!(shows(&app, "See 2 more"));
+
+    app.client.sent.clear();
+    interact(&mut app, |ui| {
+        ui.click("Unignore").expect("Unignore");
+    });
+    assert!(app.client.sent.iter().any(|command| matches!(
+        command,
+        Command::Discord(DiscordCommand::Relationship {
+            user,
+            change: RelationshipChange::Unignore,
+            ..
+        }) if user == "1"
+    )));
 }
 
 #[test]
@@ -275,6 +382,114 @@ fn view_reactions_opens_from_a_messages_menu_and_escape_closes_it() {
         keyboard::Modifiers::default(),
     ));
     assert!(app.client.state().reactions.is_none());
+}
+
+#[test]
+fn clicking_a_reactions_hover_tooltip_opens_view_reactions_on_that_reaction() {
+    let (mut app, _folder) = preview();
+    let mut item = String::new();
+    change(&mut app, |state| {
+        let messages: Vec<Arc<ChatMessage>> = state
+            .messages
+            .iter()
+            .map(|message| {
+                let mut message = (**message).clone();
+                if message.body == RILEYS {
+                    item = message.item.clone();
+                    message.reactions = vec![
+                        Reaction {
+                            key: "👍".into(),
+                            count: 2,
+                            mine: true,
+                        },
+                        Reaction {
+                            key: "🎉".into(),
+                            count: 5,
+                            mine: false,
+                        },
+                    ];
+                }
+                Arc::new(message)
+            })
+            .collect();
+        state.messages = Arc::new(messages);
+    });
+    let room = app.client.state().selected.clone().expect("selected room");
+    // Hover the less-used reaction so we verify the modal opens on it rather
+    // than defaulting to the most-reacted emoji.
+    let _ = app.update(Message::Timeline(crate::timeline::Event::PointReaction(
+        item.clone(),
+        "👍".into(),
+        true,
+    )));
+    let _ = app.update(Message::Timeline(crate::timeline::Event::ReactionDue(
+        item.clone(),
+        "👍".into(),
+    )));
+    app.client.app.apply(yapfast_core::chat::Event::Reactors {
+        room,
+        item: item.clone(),
+        key: "👍".into(),
+        after: None,
+        limit: yapfast_core::application::TIP_PEOPLE,
+        result: Ok(vec![
+            yapfast_core::chat::Reactor {
+                id: "riley".into(),
+                name: "Riley".into(),
+                me: false,
+                ..Default::default()
+            },
+            yapfast_core::chat::Reactor {
+                id: "me".into(),
+                name: "You".into(),
+                me: true,
+                ..Default::default()
+            },
+        ]),
+    });
+    let tip = ":thumbsup: reacted by Riley and You";
+    assert!(shows(&app, tip), "the hover tooltip shows who reacted");
+    interact(&mut app, |ui| {
+        ui.click(tip).expect("the reaction tooltip");
+    });
+    let window = app.client.state().reactions.as_ref().expect("the window");
+    assert_eq!(window.item, item);
+    assert_eq!(window.key, "👍", "opens on the tooltip's reaction");
+    assert!(
+        app.client.state().hovered_reaction.is_none(),
+        "clicking the tooltip closes it"
+    );
+    // Where the chip takes no click, as while timed out, nor does its
+    // tooltip: Discord's read-only tooltip opens nothing.
+    app.client.dispatch(Action::CloseReactions);
+    change(&mut app, |state| {
+        state.discord_online = true;
+        let open = state.selected.clone();
+        for room in &mut state.rooms {
+            if Some(&room.id) == open.as_ref() {
+                let room = Arc::make_mut(room);
+                room.network = yapfast_core::network::Network::Discord;
+                room.reacts = yapfast_core::chat::Reacts::None;
+            }
+        }
+    });
+    let _ = app.update(Message::Timeline(crate::timeline::Event::PointReaction(
+        item.clone(),
+        "👍".into(),
+        true,
+    )));
+    let _ = app.update(Message::Timeline(crate::timeline::Event::ReactionDue(
+        item.clone(),
+        "👍".into(),
+    )));
+    assert!(shows(&app, tip), "a read-only chip still names who reacted");
+    interact(&mut app, |ui| {
+        ui.click(tip).expect("the reaction tooltip");
+    });
+    assert!(
+        app.client.state().reactions.is_none(),
+        "a read-only tooltip opens nothing"
+    );
 }
 
 #[test]
@@ -482,6 +697,8 @@ fn a_discord_dm_offers_add_friend_or_accept_in_its_opening() {
 #[test]
 fn a_cards_effect_plays_only_under_the_pointer_and_its_frame_shows() {
     use yapfast_core::chat::{EffectLayer, ProfileEffect, ProfileFrameLayer};
+    const BANNER: &str = "https://cdn.discordapp.com/banners/1/a_b.png?size=600";
+    const MOVING_BANNER: &str = "https://cdn.discordapp.com/banners/1/a_b.gif?size=600";
     let (mut app, _folder) = preview();
     let user = app
         .client
@@ -521,6 +738,7 @@ fn a_cards_effect_plays_only_under_the_pointer_and_its_frame_shows() {
             anchor: "top".into(),
             front: true,
         }]);
+        profile.banner = Some(BANNER.into());
     });
     let wanted = |app: &App, url: &str| {
         crate::profile::profile_pictures(app.ctx())
@@ -530,6 +748,8 @@ fn a_cards_effect_plays_only_under_the_pointer_and_its_frame_shows() {
     assert!(wanted(&app, "effect-still"), "its still at rest");
     assert!(!wanted(&app, "effect-layer"), "no layers at rest");
     assert!(wanted(&app, "frame-staple"));
+    assert!(wanted(&app, BANNER), "the banner's still");
+    assert!(wanted(&app, MOVING_BANNER), "and its moving one");
     let _ = app.update(Message::Profile(profile::Event::Pointed(true)));
     assert!(wanted(&app, "effect-layer"), "it plays under the pointer");
     let _ = app.update(Message::Profile(profile::Event::Pointed(false)));
@@ -537,13 +757,66 @@ fn a_cards_effect_plays_only_under_the_pointer_and_its_frame_shows() {
         !wanted(&app, "effect-layer"),
         "and lets its layers go after"
     );
-    // With effects and frames switched off, neither is asked for.
+    // With effects, frames and backgrounds switched off, none is asked
+    // for.
     change(&mut app, |state| {
         state.cosmetics.effects = false;
         state.cosmetics.frames = false;
+        state.cosmetics.background = false;
     });
     assert!(!wanted(&app, "effect-still"));
     assert!(!wanted(&app, "frame-staple"));
+    assert!(!wanted(&app, BANNER));
+    assert!(!wanted(&app, MOVING_BANNER));
+}
+
+#[test]
+fn a_cards_badges_are_asked_for_only_while_badges_show() {
+    use yapfast_core::chat::{ProfileBadge, ProfileBadgeLevel};
+    let (mut app, _folder) = preview();
+    let user = app
+        .client
+        .state()
+        .members
+        .iter()
+        .flatten()
+        .flat_map(|members| members.iter())
+        .find(|member| member.name == "Riley")
+        .map(|member| member.id.clone())
+        .expect("Riley in the preview");
+    let _ = app.open_card(user, Point::new(400.0, 200.0));
+    change(&mut app, |state| {
+        let profile = &mut state
+            .profile
+            .as_mut()
+            .map(Arc::make_mut)
+            .expect("open")
+            .profile;
+        profile.badges = vec![ProfileBadge {
+            description: "Quest".into(),
+            icon: "badge-icon".into(),
+            link: None,
+            level: Some(ProfileBadgeLevel {
+                kind: None,
+                title: "Level 2".into(),
+                progress: String::new(),
+                picture: "badge-level".into(),
+            }),
+        }];
+    });
+    let wanted = |app: &App, url: &str| {
+        crate::profile::profile_pictures(app.ctx())
+            .iter()
+            .any(|got| got == url)
+    };
+    assert!(wanted(&app, "badge-icon"));
+    assert!(
+        wanted(&app, "badge-level"),
+        "the level's picture, for its tooltip"
+    );
+    change(&mut app, |state| state.cosmetics.badges = false);
+    assert!(!wanted(&app, "badge-icon"), "no badge is asked for");
+    assert!(!wanted(&app, "badge-level"));
 }
 
 #[test]
@@ -670,6 +943,43 @@ fn a_room_opened_during_the_member_lists_pause_shows_its_own_members() {
         state.members = Some(Ok(Arc::new(vec![zed])));
     });
     assert_eq!(member_names(&app), ["Zed"], "the new room's, at once");
+    assert!(
+        app.roster.motion.is_none(),
+        "no departures from the previous room"
+    );
+}
+
+#[test]
+fn roster_motion_keeps_visible_departures_until_the_fade_finishes() {
+    use crate::looks::MemberLine;
+    let (mut app, _folder) = preview();
+    app.show_roster(false);
+    let name = |line: &MemberLine| match line {
+        MemberLine::Member(look) => look.name.clone(),
+        MemberLine::Heading { text, .. } => text.clone(),
+        MemberLine::Placeholder => String::new(),
+    };
+    let riley = app
+        .roster
+        .lines
+        .iter()
+        .position(|line| name(line) == "Riley")
+        .expect("Riley listed");
+    let under = app.roster.lines.get(riley + 1).map(name);
+    change(&mut app, |state| {
+        let members = state.members.iter_mut().flatten().next().expect("members");
+        Arc::make_mut(members).retain(|member| member.name != "Riley");
+    });
+    let _ = app.update(Message::Members(crate::members::Event::Due));
+    assert!(!member_names(&app).iter().any(|name| name == "Riley"));
+    let motion = app.roster.motion.as_ref().expect("departing row");
+    // Riley's row keeps its place over the line that was under it, which
+    // stays a row lower until the fade ends instead of moving up under it.
+    assert_eq!(motion.held_places(), [(riley, "Riley")]);
+    assert_eq!(app.roster.lines.get(riley).map(name), under);
+    let started = motion.started;
+    let _ = app.update(Message::Members(crate::members::Event::MotionDone(started)));
+    assert!(app.roster.motion.is_none(), "the departing row is released");
 }
 
 #[test]
@@ -817,26 +1127,47 @@ fn a_hidden_member_list_keeps_no_lines_and_builds_them_again_when_shown() {
 }
 
 #[test]
+fn a_group_dm_lists_its_members() {
+    let (mut app, _folder) = preview();
+    change(&mut app, |state| {
+        let template = (*state.rooms[0]).clone();
+        state.rooms.push(Arc::new(ChatRoom {
+            id: "discord:dm:20".into(),
+            name: "Riley, Sam".into(),
+            direct: true,
+            members: 3,
+            person: None,
+            category: String::new(),
+            ..template
+        }));
+        state.navigation = Navigation::DirectMessages;
+        state.selected = Some("discord:dm:20".into());
+    });
+    assert!(
+        crate::header::members_shown(&app),
+        "the group's list is open"
+    );
+    assert!(
+        app.roster.lines.iter().any(|line| matches!(
+            line,
+            crate::looks::MemberLine::Member(look) if look.name == "Riley"
+        )),
+        "and lists its members"
+    );
+    assert!(shows(&app, "Riley"));
+}
+
+#[test]
 fn active_now_is_made_only_while_the_friends_screen_has_room_for_it() {
     let (mut app, _folder) = preview();
     let playing = yapfast_core::chat::Activity {
-        kind: yapfast_core::chat::ActivityKind::Playing,
-        name: "Stardew Valley".into(),
-        details: None,
-        state: None,
-        party: None,
-        party_id: None,
         application_id: Some("stardew".into()),
-        start: None,
-        end: None,
-        large_image: None,
-        large_text: None,
-        small_image: None,
-        small_text: None,
-        url: None,
-        link: None,
-        emoji: None,
+        ..yapfast_core::chat::Activity::new(
+            yapfast_core::chat::ActivityKind::Playing,
+            "Stardew Valley",
+        )
     };
+
     change(&mut app, |state| {
         let mut ann = friend("1", "Ann", Presence::Online);
         ann.activities = Arc::from([playing]);
@@ -846,10 +1177,13 @@ fn active_now_is_made_only_while_the_friends_screen_has_room_for_it() {
         let size = iced::Size::new(width, app.shell.frame.height);
         let _ = app.update(Message::Shell(crate::shell::Event::Resized(size)));
     };
-    width(&mut app, 1500.0);
+    width(&mut app, 1201.0);
     dm_screen(&mut app, DmScreen::Friends);
-    assert!(!app.active_now.is_empty(), "wide, Ann's card is made");
-    width(&mut app, 1100.0);
+    assert!(
+        !app.active_now.is_empty(),
+        "wider than 1200 px, Ann's card is made"
+    );
+    width(&mut app, 1200.0);
     assert!(app.active_now.is_empty(), "too narrow to show, none is");
     assert!(!crate::active_now::active_now_minutes(&app));
     width(&mut app, 1500.0);
@@ -909,6 +1243,64 @@ fn riley_in_party(app: &mut App) {
     dm_screen(app, DmScreen::Friends);
 }
 
+/// The colour Active Now draws low in its empty column, under its one card.
+fn active_now_ground(app: &App) -> [u8; 3] {
+    let size = iced::Size::new(420.0, 600.0);
+    let mut ui = Simulator::with_size(
+        iced::Settings::default(),
+        size,
+        crate::active_now::view(app.ctx()),
+    );
+    let (width, _, pixels) = super::drawn(&mut ui);
+    // Drawn at twice the size: well clear of the card and the edge line.
+    let at = ((1000 * width + 400) * 4) as usize;
+    [pixels[at], pixels[at + 1], pixels[at + 2]]
+}
+
+fn rgb_bytes(colour: iced::Color) -> [u8; 3] {
+    let byte = |part: f32| (part * 255.0).round() as u8;
+    [byte(colour.r), byte(colour.g), byte(colour.b)]
+}
+
+/// Active Now lies on the chat's ground, as the member list does, not on
+/// the account panel's darker one.
+#[test]
+fn active_now_lies_on_the_chat_ground_like_the_member_list() {
+    let (mut app, _folder) = preview();
+    assert!(app.choose_theme("yap"));
+    riley_in_party(&mut app);
+    assert_ne!(app.theme.chat, app.theme.panel);
+    assert_eq!(active_now_ground(&app), rgb_bytes(app.theme.chat));
+    // Bonfire keeps Discord's measured shade.
+    assert!(app.choose_theme("bonfire"));
+    assert_eq!(
+        active_now_ground(&app),
+        rgb_bytes(crate::style::hex(0x1a1a1e))
+    );
+}
+
+/// A theme's art for the members surface shows in Active Now, as it does
+/// in the member list, rather than a solid ground hiding it.
+#[test]
+fn a_themes_members_art_shows_in_active_now() {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([16, 56, 24, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("a picture");
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({
+            "art": { "surfaces": { "members": { "image": "moss.png", "fit": "cover" } } }
+        }),
+        &[("moss.png", &png)],
+    );
+    riley_in_party(&mut app);
+    assert!(app.themes.decorates(
+        &app.theme.id,
+        yapfast_core::themes::package::art::ArtSurface::Members
+    ));
+    assert_eq!(active_now_ground(&app), [16, 56, 24]);
+}
+
 #[test]
 fn a_friends_voice_channel_clicked_on_the_friends_screen_goes_to_it() {
     let (mut app, _folder) = preview();
@@ -938,7 +1330,7 @@ fn a_voice_row_of_an_active_now_card_goes_to_its_channel() {
 #[test]
 fn a_message_requests_time_today_follows_the_12_hour_clock() {
     let (mut app, _folder) = preview();
-    app.layout.prefs.twelve_hour_clock = true;
+    app.layout.prefs.twelve_hour_clock = Some(true);
     let now = yapfast_core::clock::now_ms();
     change(&mut app, |state| {
         state.friend_requests = vec![FriendRequest {
@@ -1136,29 +1528,36 @@ fn select_and_copy(app: &mut App, line: iced::Rectangle) -> (Vec<String>, iced::
             c,
             keyboard::Modifiers::CTRL,
             physical,
+            None,
         ))));
     }
     (written, status)
 }
 
-/// What a task the window's update returned writes to the clipboard.
-fn clipboard_writes(task: iced::Task<Message>) -> Vec<String> {
-    use iced::futures::StreamExt;
-    let Some(mut actions) = iced_runtime::task::into_stream(task) else {
-        return Vec::new();
-    };
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut written = Vec::new();
-    while let std::task::Poll::Ready(Some(action)) = actions.poll_next_unpin(&mut cx) {
-        if let iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Write {
-            contents,
-            ..
-        }) = action
-        {
-            written.push(contents);
-        }
+#[test]
+fn repeated_left_clicks_select_a_word_or_line_in_the_timeline() {
+    use iced::mouse::{Button, Event as Mouse};
+
+    for (clicks, expected) in [(2, "Yep"), (3, RILEYS)] {
+        let (mut app, _folder) = preview();
+        let body = text_bounds(&app, RILEYS);
+        interact(&mut app, |ui| {
+            ui.point_at(Point::new(body.x + 6.0, body.center_y()));
+            ui.simulate((0..clicks).flat_map(|_| {
+                [
+                    iced::Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+                    iced::Event::Mouse(Mouse::ButtonReleased(Button::Left)),
+                ]
+            }));
+        });
+        interact(&mut app, |ui| {
+            ui.simulate([iced::Event::Mouse(Mouse::ButtonReleased(Button::Left))]);
+        });
+        assert_eq!(
+            crate::timeline::selection::copied_selection(&app).as_deref(),
+            Some(expected)
+        );
     }
-    written
 }
 
 #[test]
@@ -1245,4 +1644,589 @@ fn a_full_profiles_plain_name_selects_and_a_styled_one_doesnt() {
     let (copied, status) = select_and_copy(&mut app, name);
     assert!(copied.is_empty(), "{copied:?}");
     assert_eq!(status, iced::event::Status::Ignored);
+}
+
+/// Gives the open server `count` more members online, "Member 0" on.
+fn crowd(app: &mut App, count: usize) {
+    change(app, |state| {
+        for members in state.members.iter_mut().flatten() {
+            let members = Arc::make_mut(members);
+            let first = members[0].clone();
+            for at in 0..count {
+                let mut member = first.clone();
+                member.id = format!("crowd-{at}");
+                member.name = format!("Member {at}");
+                members.push(member);
+            }
+        }
+    });
+    app.show_roster(false);
+}
+
+#[test]
+fn a_discord_list_is_sized_to_its_full_count_and_tells_its_rows_in_view() {
+    use crate::looks::MemberLine;
+    use yapfast_core::chat::{Command, DiscordCommand, MemberRows};
+
+    let (mut app, _folder) = preview();
+    let room = discord::room_id("10", "20");
+    // A server of 1,000 online, Discord's first range of them sent.
+    change(&mut app, |state| {
+        let mut channel = (*state.rooms[0]).clone();
+        channel.id.clone_from(&room);
+        state.rooms.push(Arc::new(channel));
+        state.selected = Some(room.clone());
+        let Some(Ok(members)) = &state.members else {
+            panic!("the preview lists members");
+        };
+        let first = members[0].clone();
+        let members: Vec<_> = (0..99)
+            .map(|at| {
+                let mut member = first.clone();
+                member.id = format!("crowd-{at}");
+                member.name = format!("Member {at}");
+                member.group = Some("Online — 1000".into());
+                member
+            })
+            .collect();
+        state.members = Some(Ok(Arc::new(members)));
+        state.member_rows = Some(Arc::new(MemberRows {
+            total: 1001,
+            headings: vec![(0, "Online — 1000".into(), None)],
+            members: (1..100).collect(),
+        }));
+    });
+    app.show_roster(false);
+    assert_eq!(app.roster.lines.len(), 1001, "a line for every row");
+    assert!(matches!(app.roster.lines[99], MemberLine::Member(_)));
+    assert!(matches!(app.roster.lines[100], MemberLine::Placeholder));
+    let told = |app: &App| {
+        app.client
+            .sent
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::Discord(DiscordCommand::MemberRows {
+                    room: on,
+                    first,
+                    last,
+                }) if *on == room => Some((*first, *last)),
+                _ => None,
+            })
+    };
+    assert_eq!(
+        told(&app).map(|(first, _)| first),
+        Some(0),
+        "shown, its top is told"
+    );
+
+    // Scrolled to the end, the rows there are told once scrolling stops,
+    // as Discord's client tells them.
+    app.client.sent.clear();
+    let (width, height) = (app.shell.frame.width, app.shell.frame.height);
+    interact(&mut app, |ui| {
+        ui.point_at(Point::new(width - 100.0, height / 2.0));
+        ui.simulate(crate::widgets::swipe(-100_000.0));
+    });
+    assert!(
+        app.roster.scroll.offset > 40_000.0,
+        "the list scrolls past what came"
+    );
+    assert_eq!(told(&app), None, "not while it scrolls");
+    let due = app.roster.rows_due;
+    let _ = app.update(Message::Members(crate::members::Event::RowsDue(due)));
+    let (first, last) = told(&app).expect("the rows in view");
+    assert_eq!(last, 1000);
+    assert!(first > 900 && first < last);
+    // A report that came before another tells nothing.
+    app.client.sent.clear();
+    let _ = app.update(Message::Members(crate::members::Event::RowsDue(due - 1)));
+    assert_eq!(told(&app), None);
+}
+
+/// The names of the member lines whose pictures are asked for.
+fn names_shown(app: &App) -> Vec<String> {
+    crate::members::lines_shown(app)
+        .into_iter()
+        .filter_map(|line| match line {
+            crate::looks::MemberLine::Member(look) => Some(look.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_member_grid_asks_for_the_pictures_of_the_tiles_it_builds() {
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({
+            "layout": { "members_style": "grid", "grid": { "columns": 3, "size": 50 } }
+        }),
+        &[],
+    );
+    crowd(&mut app, 150);
+    app.roster.scroll = crate::sync::Scroll {
+        offset: 1500.0,
+        height: 600.0,
+    };
+    let mut ui = Simulator::with_size(iced::Settings::default(), app.shell.frame, app.view());
+    let mut built = Vec::new();
+    let _ = ui.find(|candidate: iced_test::selector::Candidate<'_>| {
+        if let iced_test::selector::Candidate::Text { content, .. } = candidate
+            && content.starts_with("Member ")
+        {
+            built.push(content.to_owned());
+        }
+        None::<()>
+    });
+    drop(ui);
+    // Asked for at the room the grid was laid out in.
+    let shown = names_shown(&app);
+    assert!(!built.is_empty(), "the grid builds tiles down the list");
+    for name in &built {
+        assert!(
+            shown.contains(name),
+            "{name}'s tile is built, so their picture is asked for ({shown:?})"
+        );
+    }
+}
+
+#[test]
+fn a_collapsed_strip_builds_and_asks_for_only_the_faces_near_its_view() {
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({ "layout": { "members": "collapsed" } }),
+        &[],
+    );
+    crowd(&mut app, 120);
+    app.roster.strip = crate::sync::Scroll {
+        offset: 1200.0,
+        height: 600.0,
+    };
+    let shown = names_shown(&app);
+    assert!(shown.iter().any(|name| name == "Member 30"), "{shown:?}");
+    assert!(!shown.iter().any(|name| name == "Member 0"), "{shown:?}");
+    assert!(shown.len() < 40, "a screen's worth, not every member");
+}
+
+/// Keeps the open server's first `count` members.
+fn keep_members(app: &mut App, count: usize) {
+    change(app, |state| {
+        for members in state.members.iter_mut().flatten() {
+            Arc::make_mut(members).truncate(count);
+        }
+    });
+    app.show_roster(false);
+}
+
+/// The member texts the window builds.
+fn members_built(app: &App) -> Vec<String> {
+    let mut ui = Simulator::with_size(iced::Settings::default(), app.shell.frame, app.view());
+    let mut built = Vec::new();
+    let _ = ui.find(|candidate: iced_test::selector::Candidate<'_>| {
+        if let iced_test::selector::Candidate::Text { content, .. } = candidate
+            && content.starts_with("Member ")
+        {
+            built.push(content.to_owned());
+        }
+        None::<()>
+    });
+    built
+}
+
+#[test]
+fn a_member_list_left_far_down_shows_a_shorter_one_whole() {
+    let (mut app, _folder) = super::preview();
+    // Far down a big server's list, then a conversation with few members
+    // (a group DM): the list that fits never reports where it is.
+    crowd(&mut app, 150);
+    app.roster.scroll = crate::sync::Scroll {
+        offset: 4000.0,
+        height: 600.0,
+    };
+    assert!(!members_built(&app).iter().any(|name| name == "Member 0"));
+    keep_members(&mut app, 4);
+    let kept: Vec<String> = app
+        .roster
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            crate::looks::MemberLine::Member(look) => Some(look.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!kept.is_empty());
+    let shown = names_shown(&app);
+    for name in &kept {
+        assert!(shown.contains(name), "{name} shows ({shown:?})");
+    }
+    crowd(&mut app, 1);
+    app.roster.scroll = crate::sync::Scroll {
+        offset: 4000.0,
+        height: 600.0,
+    };
+    assert!(
+        members_built(&app).iter().any(|name| name == "Member 0"),
+        "the short list's rows are built"
+    );
+}
+
+#[test]
+fn a_member_grid_left_far_down_shows_a_shorter_one_whole() {
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({
+            "layout": { "members_style": "grid", "grid": { "columns": 3, "size": 50 } }
+        }),
+        &[],
+    );
+    crowd(&mut app, 150);
+    app.roster.scroll = crate::sync::Scroll {
+        offset: 4000.0,
+        height: 600.0,
+    };
+    keep_members(&mut app, 3);
+    crowd(&mut app, 1);
+    assert!(names_shown(&app).iter().any(|name| name == "Member 0"));
+    assert!(members_built(&app).iter().any(|name| name == "Member 0"));
+}
+
+#[test]
+fn a_member_card_opens_beside_their_row_in_a_shorter_list_left_far_down() {
+    let (mut app, _folder) = super::preview();
+    crowd(&mut app, 150);
+    app.roster.scroll = crate::sync::Scroll {
+        offset: 4000.0,
+        height: 600.0,
+    };
+    keep_members(&mut app, 4);
+    let id = app
+        .roster
+        .lines
+        .iter()
+        .find_map(|line| match line {
+            crate::looks::MemberLine::Member(look) => Some(look.id.clone()),
+            _ => None,
+        })
+        .expect("a member");
+    let _ = crate::members::open_member(&mut app, &id);
+    let left_down = app.profiles.card.as_ref().expect("the card").at;
+    // The list that fits sits at its top, whatever offset it last reported.
+    app.roster.scroll.offset = 0.0;
+    let _ = crate::members::open_member(&mut app, &id);
+    assert_eq!(app.profiles.card.as_ref().expect("the card").at, left_down);
+}
+
+#[test]
+fn a_collapsed_strip_that_fits_shows_every_face_however_it_was_left() {
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({ "layout": { "members": "collapsed" } }),
+        &[],
+    );
+    // Left far down a big server's strip, then a server whose faces fit:
+    // a strip that fits never reports where it is.
+    crowd(&mut app, 120);
+    app.roster.strip = crate::sync::Scroll {
+        offset: 2000.0,
+        height: 600.0,
+    };
+    keep_members(&mut app, 8);
+    assert_eq!(names_shown(&app).len(), 8, "every face, from the top");
+    // Started 600 px tall, then made taller with 25 faces that fit.
+    app.roster.strip = crate::sync::Scroll {
+        offset: 0.0,
+        height: 600.0,
+    };
+    crowd(&mut app, 17);
+    assert!(names_shown(&app).len() < 25);
+    let _ = app.update(Message::Members(crate::members::Event::StripSized(
+        iced::Size::new(56.0, 1400.0),
+    )));
+    assert_eq!(
+        names_shown(&app).len(),
+        25,
+        "the strip's laid-out height counts"
+    );
+}
+
+#[test]
+fn a_theme_cuts_peoples_names_only_once_let() {
+    let face = |name: &str| {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/fonts/display-names")
+                .join(name),
+        )
+        .expect("a face")
+    };
+    let (first, second) = (face("DisplayName-8Bit.ttf"), face("DisplayName-Modern.ttf"));
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({
+            "type": { "names": { "style": "ransom", "fonts": ["a.ttf", "b.ttf"],
+                "papers": [["#ffffff", "#000000"]] } }
+        }),
+        &[("a.ttf", &first), ("b.ttf", &second)],
+    );
+    assert!(
+        app.themes.ransom(&app.theme.id).is_some(),
+        "the theme cuts names"
+    );
+    assert!(!crate::theme_chrome::cuts_names(app.ctx()), "not until let");
+    let id = app.theme.id.clone();
+    app.layout.theme_content.insert(id);
+    assert!(crate::theme_chrome::cuts_names(app.ctx()));
+}
+
+#[test]
+fn a_composer_key_is_kept_no_bigger_than_its_drawn_at() {
+    use yapfast_core::themes::package::art::KeySlot;
+    let mut png = Vec::new();
+    image::RgbaImage::new(1024, 1024)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("a key picture");
+    let (app, _folder) = super::themed(
+        serde_json::json!({
+            "art": { "keys": {
+                "gif": { "image": "key.png" },
+                "emoji": { "image": "key.png", "pressed": "key.png", "size": [40, 30] }
+            } }
+        }),
+        &[("key.png", &png)],
+    );
+    let kept = |handle: &iced::advanced::image::Handle| match handle {
+        iced::advanced::image::Handle::Rgba { width, height, .. } => (*width, *height),
+        _ => panic!("decoded"),
+    };
+    let gif = app
+        .themes
+        .composer_key(&app.theme.id, KeySlot::Gif)
+        .expect("the GIF key");
+    // No size: half its picture, at most the largest key, kept at 2x.
+    assert_eq!((gif.size.width, gif.size.height), (96.0, 96.0));
+    assert_eq!(kept(&gif.up), (192, 192));
+    let emoji = app
+        .themes
+        .composer_key(&app.theme.id, KeySlot::Emoji)
+        .expect("the emoji key");
+    assert!(kept(&emoji.up).0 <= 80 && kept(&emoji.up).1 <= 60);
+    assert!(kept(emoji.down.as_ref().expect("pressed")).1 <= 60);
+    assert!(
+        app.themes
+            .composer_key(&app.theme.id, KeySlot::Sticker)
+            .is_none()
+    );
+}
+
+/// Every display name style draws a name that can be seen, on a light
+/// profile and a dark one, in each font Discord has and in fonts and
+/// effects Yapfast doesn't know: one person's own card showed no name.
+/// `YAPFAST_NAME_SHEET=file.ppm` also writes them all out, to look at.
+#[test]
+fn every_name_style_draws_a_name_that_shows() {
+    use yapfast_core::chat::NameStyle;
+    let (_app, _folder) = preview();
+    let name = "Lyric x7o6 ✦";
+    let colors: [&[u32]; 3] = [&[0xffffff], &[0x1e1f22], &[0xff66cc, 0x66ccff]];
+    let mut rows: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut missing = Vec::new();
+    for dark in [false, true] {
+        let ground: u32 = if dark { 0x121214 } else { 0xfbfbfb };
+        for font in [
+            0u8, 1, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 99,
+        ] {
+            for effect in 0u8..=9 {
+                for colors in colors {
+                    let style = NameStyle::new(font, effect, colors);
+                    let look = crate::looks::name_look(Some(&style), name, false, dark)
+                        .expect("a style with colours");
+                    let _ = crate::fonts::style_font(look.font(), 700);
+                    let mut system = iced::advanced::graphics::text::font_system()
+                        .write()
+                        .expect("font system");
+                    let picture = crate::paint::styled_name(system.raw(), name, &look, 20.0, 700);
+                    drop(system);
+                    let canvas = picture.canvas;
+                    // Over the ground, how many pixels stand out from it.
+                    let [gr, gg, gb] = [(ground >> 16) & 255, (ground >> 8) & 255, ground & 255];
+                    let mut over = Vec::with_capacity(canvas.pixels.len());
+                    let mut seen = 0;
+                    for pixel in canvas.pixels.as_chunks::<4>().0 {
+                        let a = u32::from(pixel[3]);
+                        let mix = |c: u8, g: u32| (u32::from(c) * a + g * (255 - a)) / 255;
+                        let (r, g, b) = (mix(pixel[0], gr), mix(pixel[1], gg), mix(pixel[2], gb));
+                        let far = r.abs_diff(gr) + g.abs_diff(gg) + b.abs_diff(gb);
+                        seen += usize::from(far > 120);
+                        over.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+                    }
+                    if seen < 40 {
+                        missing.push((dark, font, effect, colors.to_vec(), seen));
+                    }
+                    rows.push((canvas.width, canvas.height, over));
+                }
+            }
+        }
+    }
+    // A PPM picture, rows one under another on the first row's ground.
+    if let Ok(path) = std::env::var("YAPFAST_NAME_SHEET") {
+        let width = rows.iter().map(|row| row.0).max().unwrap_or(1);
+        let height: u32 = rows.iter().map(|row| row.1).sum();
+        let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for (w, h, pixels) in &rows {
+            for y in 0..*h {
+                for x in 0..width {
+                    let at = ((y * w + x.min(w - 1)) * 4) as usize;
+                    out.extend_from_slice(&pixels[at..at + 3]);
+                }
+            }
+        }
+        std::fs::write(path, out).expect("sheet");
+    }
+    assert!(missing.is_empty(), "names that don't show: {missing:?}");
+}
+
+/// A card seen 2026-11-22: a light profile theme in the dark
+/// app, and a white display name style. The style takes the card's
+/// light ground, so the name is drawn dark enough to read; before, it
+/// was made for the app's dark ground and drawn white on white.
+#[test]
+fn a_styled_name_on_a_light_profile_theme_reads_on_it() {
+    use yapfast_core::chat::{NameStyle, Profile};
+    let (mut app, _folder) = preview();
+    let style = Arc::new(NameStyle::new(10, 1, &[0xffffff]));
+    change(&mut app, |state| {
+        state.discord_user = Some("42".into());
+        state.account_profile = Some(Arc::new(Profile {
+            id: "42".into(),
+            name: "Lyric".into(),
+            handle: "x7o6".into(),
+            style: Some(style.clone()),
+            theme: Some([0xf4e9ff, 0xffffff]),
+            ..Default::default()
+        }));
+    });
+    let theme = app.ctx().look.theme;
+    assert!(theme.dark, "the preview's app theme is dark");
+    let light_card = Some([0xf4e9ff, 0xffffff]);
+    assert!(!crate::profile::body::name_on_dark(theme, light_card));
+    assert!(crate::profile::body::name_on_dark(theme, None));
+    assert!(crate::profile::body::name_on_dark(
+        theme,
+        Some([0x101018, 0x202030])
+    ));
+    let on_card = crate::looks::name_look(Some(&style), "Lyric", false, false).expect("styled");
+    let [r, g, b] = [
+        on_card.main >> 16,
+        (on_card.main >> 8) & 255,
+        on_card.main & 255,
+    ];
+    assert!(
+        r + g + b < 3 * 0xa0,
+        "white is darkened to read on the light card: {:06x}",
+        on_card.main
+    );
+    // The card itself opens with its name drawn.
+    let _ = app.update(Message::Status(crate::status::Event::Toggle));
+    assert!(app.profiles.account.is_some());
+}
+
+/// Someone in a voice channel wears their server tag beside their name,
+/// as their member row does, and only while server tags show.
+#[test]
+fn someone_in_voice_wears_their_server_tag() {
+    use yapfast_core::chat::{NameStyle, ServerTag, VoicePerson};
+    let (mut app, _folder) = preview();
+    change(&mut app, |state| {
+        let party = state
+            .rooms
+            .iter_mut()
+            .find(|room| room.id == "party-voice")
+            .expect("the preview's Party");
+        Arc::make_mut(party).people = vec![VoicePerson {
+            id: "riley".into(),
+            name: "Riley".into(),
+            style: Some(Arc::new(NameStyle::new(3, 2, &[0xff00ff]))),
+            tag: Some(ServerTag {
+                text: "GUYS".into(),
+                badge: None,
+                guild: None,
+            }),
+            ..Default::default()
+        }];
+    });
+    app.client
+        .dispatch(Action::Navigate(Navigation::Server("coop".into())));
+    let _ = app.sync();
+    assert!(shows(&app, "Riley"), "Riley under Party");
+    assert!(shows(&app, "GUYS"), "with her server tag");
+}
+
+/// A status of emoji alone shows big, on a profile's bubble and in the
+/// account popover; words, or emoji among words, keep their size.
+#[test]
+fn a_status_of_emoji_alone_is_big() {
+    use crate::looks::Status;
+    let alone = |words: &str, emoji: Option<&str>| {
+        crate::profile::body::emoji_alone(&Status {
+            words: words.into(),
+            emoji: emoji.map(str::to_owned),
+            ..Status::default()
+        })
+    };
+    assert!(alone("🍵", None));
+    assert!(alone("🍵 ✨", None));
+    assert!(alone("", Some("https://cdn.discordapp.com/emojis/1.png")));
+    assert!(!alone("tea 🍵", None));
+    assert!(!alone("brb", None));
+    assert!(!alone(
+        "brb",
+        Some("https://cdn.discordapp.com/emojis/1.png")
+    ));
+    assert!(!alone("", None));
+}
+
+#[test]
+fn a_nitro_avatar_in_the_member_list_plays_only_while_its_row_is_pointed_at() {
+    let (mut app, _folder) = preview();
+    let still = "https://cdn.discordapp.com/avatars/3/a_riley.png?size=128";
+    let gif = "https://cdn.discordapp.com/avatars/3/a_riley.gif?size=128";
+    let party = super::animated_emoji();
+    let mut riley = String::new();
+    change(&mut app, |state| {
+        for members in state.members.iter_mut().flatten() {
+            for member in Arc::make_mut(members).iter_mut() {
+                if member.name == "Riley" {
+                    member.avatar = Some(still.into());
+                    riley = member.id.clone();
+                }
+            }
+        }
+        state.pictures.insert(gif.into(), party.clone());
+    });
+    app.show_roster(false);
+    app.layout.prefs.animate = crate::layout::Animate::Always;
+    let plays = |app: &App| {
+        super::redraw(app);
+        let at = Arc::as_ptr(&party) as usize;
+        app.win
+            .pictures
+            .players
+            .keys()
+            .iter()
+            .any(|key| key.0 == at)
+    };
+    let wanted = |app: &App| app.pictures_shown(false).iter().any(|url| url == gif);
+    assert!(
+        !wanted(&app) && !plays(&app),
+        "held still and not asked for"
+    );
+    let _ = app.update(Message::Members(crate::members::Event::Point(
+        riley.clone(),
+        true,
+    )));
+    assert!(wanted(&app), "asked for while pointed at");
+    assert!(plays(&app), "playing while pointed at");
+    // Animate's Never holds it still, and nothing asks for it.
+    app.layout.prefs.animate = crate::layout::Animate::Never;
+    assert!(!wanted(&app) && !plays(&app));
+    app.layout.prefs.animate = crate::layout::Animate::Always;
+    let _ = app.update(Message::Members(crate::members::Event::Point(riley, false)));
+    assert!(!wanted(&app), "let go once the pointer leaves");
+    assert!(!plays(&app), "and its player with it");
 }

@@ -40,6 +40,47 @@ impl Application {
         ))]
     }
 
+    pub(super) fn change_username(&mut self, username: String, password: String) -> Vec<Effect> {
+        if self.state.username_saving {
+            return vec![];
+        }
+        let username = username.trim().trim_start_matches('@').to_lowercase();
+        if let Err(reason) = validate_discord_username(&username) {
+            self.state.username_error = Some(reason.into());
+            return vec![];
+        }
+        if password.is_empty() {
+            self.state.username_error = Some("Enter your current password.".into());
+            return vec![];
+        }
+        if self.state.account_username.as_deref() == Some(username.as_str()) {
+            self.state.username_error = Some("That's already your username.".into());
+            return vec![];
+        }
+        self.state.username_saving = true;
+        self.state.username_error = None;
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::ChangeUsername { username, password },
+        ))]
+    }
+
+    pub(super) fn username_changed(&mut self, result: Result<String, String>) {
+        self.state.username_saving = false;
+        match result {
+            Ok(username) => {
+                self.state.username_error = None;
+                // Only the username: with Matrix, the account's name and
+                // avatar shown are Matrix's, not this Discord account's.
+                #[cfg(feature = "discord")]
+                self.describe_active_account(&username, "", "");
+                self.state.account_username = Some(username);
+            }
+            Err(error) => {
+                self.state.username_error = Some(error);
+            }
+        }
+    }
+
     pub(super) fn set_custom_status(
         &mut self,
         emoji: Option<String>,
@@ -122,6 +163,7 @@ impl Application {
                 effect: self.state.cosmetics.effects,
                 // The DM's panel draws no frame, so nothing of one is fetched.
                 frame: false,
+                badges: self.state.cosmetics.badges,
             }))]
         } else {
             vec![]
@@ -354,6 +396,7 @@ impl Application {
         let Some(name) = name else {
             return vec![];
         };
+        let mut server = None;
         let text = match ask {
             PersonAsk::Note => None,
             PersonAsk::Nickname => match friend {
@@ -361,6 +404,16 @@ impl Application {
                 None => return vec![],
             },
             PersonAsk::Call | PersonAsk::Unfriend | PersonAsk::Block => Some(String::new()),
+            PersonAsk::TransferGroupOwnership => {
+                if !self.can_manage_group_member(&user) {
+                    return vec![];
+                }
+                let Some(room) = self.state.selected.clone() else {
+                    return vec![];
+                };
+                server = Some(room);
+                Some(String::new())
+            }
             PersonAsk::ServerNickname | PersonAsk::Timeout | PersonAsk::Kick | PersonAsk::Ban => {
                 return vec![];
             }
@@ -373,7 +426,7 @@ impl Application {
             text,
             saving: false,
             error: None,
-            server: None,
+            server,
             choice: 0,
         });
         if ask == PersonAsk::Note {
@@ -383,6 +436,21 @@ impl Application {
         } else {
             vec![]
         }
+    }
+
+    /// Takes `user` out of the open group DM this account owns, with no
+    /// dialog first: Discord's client removes them as soon as Remove From
+    /// Group is chosen. A failure shows as a notice.
+    pub(super) fn remove_from_group(&self, user: String) -> Vec<Effect> {
+        if !self.can_manage_group_member(&user) {
+            return vec![];
+        }
+        let Some(room) = self.state.selected.clone() else {
+            return vec![];
+        };
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::RemoveFromGroup { room, user },
+        ))]
     }
 
     /// Carries out what the person dialog asks for: saving the note or
@@ -420,6 +488,12 @@ impl Application {
                 // Discord's client names a confirmation by the menu it came from.
                 return self.change_relationship(user, change, location);
             }
+            PersonAsk::TransferGroupOwnership => {
+                let Some(room) = dialog.server.clone() else {
+                    return vec![];
+                };
+                DiscordCommand::TransferGroupOwnership { room, user }
+            }
             PersonAsk::ServerNickname | PersonAsk::Timeout | PersonAsk::Kick | PersonAsk::Ban => {
                 let Some(server) = dialog.server.clone() else {
                     return vec![];
@@ -437,16 +511,103 @@ impl Application {
         vec![Effect::Backend(Command::Discord(command))]
     }
 
+    /// Takes what the connected account says of itself into its row of the
+    /// switcher. The list is read when Yapfast starts, before the account
+    /// has connected, so a login linked before there could be several has
+    /// no name or picture in it until now; the connection's own data fills
+    /// them in, and keeps them current when they change.
+    #[cfg(feature = "discord")]
+    pub(super) fn describe_active_account(&mut self, username: &str, name: &str, avatar: &str) {
+        let active = self.state.discord_active.as_str();
+        let Some(row) = self
+            .state
+            .discord_accounts
+            .iter_mut()
+            .find(|account| account.id == active)
+        else {
+            return;
+        };
+        if !username.is_empty() && row.username != username {
+            username.clone_into(&mut row.username);
+        }
+        if !name.is_empty() && row.name != name {
+            name.clone_into(&mut row.name);
+        }
+        if !avatar.is_empty() && row.avatar.as_deref() != Some(avatar) {
+            row.avatar = Some(avatar.to_owned());
+        }
+    }
+
+    /// Asks for this account's recent mentions under the Mentions inbox's
+    /// filter. A filter that may list what the kept ones lack (a kind turned
+    /// back on, another server or all of them) lets them go until the answer
+    /// comes, as Discord's client clears its list; a narrower one keeps
+    /// them, the view hiding what it leaves out.
+    pub(super) fn load_recent_mentions(
+        &mut self,
+        query: crate::chat::MentionsQuery,
+    ) -> Vec<Effect> {
+        if self
+            .state
+            .recent_mentions_query
+            .as_ref()
+            .is_some_and(|before| query.widens(before))
+        {
+            self.state.recent_mentions = Arc::default();
+        }
+        self.state.recent_mentions_query = Some(query.clone());
+        if self.state.preview {
+            return vec![];
+        }
+        tracing::info!(?query, "asking for recent mentions");
+        vec![Effect::Backend(Command::Discord(
+            DiscordCommand::RecentMentions(query),
+        ))]
+    }
+
+    /// The account's recent mentions came for `query`, each with its room:
+    /// the newest first, as Discord lists them, up to [`RECENT_MENTIONS`].
+    /// They take the place of those kept, as Discord's client's first page
+    /// does; an answer to a query since changed is dropped.
+    pub(super) fn recent_mentions_came(
+        &mut self,
+        query: crate::chat::MentionsQuery,
+        result: Result<Vec<(String, ChatMessage)>, String>,
+    ) {
+        match result {
+            // One that came after the account was unlinked isn't kept.
+            Ok(_) if self.state.discord_user.is_none() => {}
+            Ok(_) if self.state.recent_mentions_query.as_ref() != Some(&query) => {
+                tracing::info!(?query, "dropped recent mentions for an old filter");
+            }
+            Ok(mentions) => {
+                let mut kept: Vec<_> = mentions
+                    .into_iter()
+                    .map(|(room, message)| (room, Arc::new(message)))
+                    .collect();
+                kept.sort_by_key(|(_, message)| std::cmp::Reverse(message.timestamp));
+                kept.truncate(RECENT_MENTIONS);
+                tracing::info!(kept = kept.len(), "listed recent mentions");
+                self.state.recent_mentions = Arc::new(kept);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not list recent mentions");
+            }
+        }
+    }
+
     /// Shows what a Discord snapshot says about the account and its lists.
     #[cfg(feature = "discord")]
     pub(super) fn show_snapshot(
         &mut self,
         snapshot: Arc<yapfast_discord::service::Snapshot>,
     ) -> Vec<Effect> {
+        let connections_changed = snapshot.connections_changed;
         self.state.discord_online = snapshot.status == yapfast_discord::service::Status::Online;
         if let Some(account) = &snapshot.account {
             self.state.account_username =
                 Some(account.username.clone()).filter(|name| !name.is_empty());
+            self.describe_active_account(&account.username, &account.name, &account.avatar);
         }
         // Without Matrix, the account is Discord's.
         #[cfg(not(feature = "matrix"))]
@@ -468,9 +629,21 @@ impl Application {
             });
         }
         self.state.discord_linked = true;
+        // Set the initial destination before the room index can select a DM.
+        if self.state.discord_user.is_none()
+            && snapshot.user_id.is_some()
+            && self.state.navigation == Navigation::DirectMessages
+            && self.state.selected.is_none()
+            && self.state.dm_screen.is_none()
+            && self.pending_open.is_none()
+        {
+            self.state.dm_screen = Some(DmScreen::Friends);
+        }
+        if self.state.discord_user != snapshot.user_id {
+            self.forget_activity_links();
+        }
         self.state.discord_user.clone_from(&snapshot.user_id);
-        self.state.discord_presence =
-            Some(snapshot.presence.clone()).filter(|presence| !presence.is_empty());
+        self.state.discord_presence = crate::chat::AccountPresence::from_wire(&snapshot.presence);
         if !Arc::ptr_eq(&self.state.discord_friends, &snapshot.friends) {
             self.state.discord_friends = snapshot.friends.clone();
             self.state.people_changed();
@@ -495,6 +668,51 @@ impl Application {
                 .collect();
             self.state.people_changed();
         }
+        if changed(|a, b| Arc::ptr_eq(&a.ignored_list, &b.ignored_list)) {
+            self.state.discord_ignored_list = snapshot
+                .ignored_list
+                .iter()
+                .map(|ignored| chat::Blocked {
+                    id: ignored.user_id.clone(),
+                    name: ignored.name.clone(),
+                    username: ignored.username.clone(),
+                    avatar: Some(ignored.avatar.clone()),
+                })
+                .collect();
+            self.state.people_changed();
+        }
+        if changed(|a, b| Arc::ptr_eq(&a.favorites, &b.favorites)) {
+            self.state.channel_favorites = snapshot
+                .favorites
+                .entries
+                .iter()
+                .map(|entry| ChannelFavorite {
+                    id: entry.id.to_string(),
+                    name: entry.nickname.clone(),
+                    category: entry.kind == 2,
+                    reference: entry.kind == 1,
+                    parent: entry.parent_id.to_string(),
+                    position: entry.position,
+                    collapsed: entry.collapsed,
+                })
+                .collect();
+            self.state.favorites_visible = snapshot.favorites.shown();
+            self.state.favorites_muted = snapshot.favorites.muted;
+            self.state.list_changes = self.state.list_changes.wrapping_add(1);
+        }
+        if changed(|a, b| Arc::ptr_eq(&a.privacy, &b.privacy))
+            && let Some(dialog) = self.state.server_privacy.as_mut()
+            && !dialog.saving
+            && let Some(guild) = discord::parse_server(&dialog.server)
+        {
+            let p = snapshot.privacy.for_server(guild);
+            dialog.privacy = chat::ServerPrivacy {
+                direct_messages: p.direct_messages,
+                message_requests: p.message_requests,
+                activity_status: p.activity_status,
+                activity_joining: p.activity_joining,
+            };
+        }
         self.state.discord_ignored = snapshot.ignored.clone();
         self.state.discord_names = Some(snapshot.names.clone());
         if changed(|a, b| Arc::ptr_eq(&a.friend_list, &b.friend_list)) {
@@ -511,6 +729,7 @@ impl Application {
                     activity: friend.activity.clone(),
                     activities: friend.activities.clone(),
                     since: friend.since,
+                    style: friend.style.map(|style| Arc::new(style.into())),
                 })
                 .collect();
             self.state.people_changed();
@@ -631,6 +850,7 @@ impl Application {
             effects.extend(self.prefetch_stickers());
         }
         effects.extend(self.ask_activity());
+        effects.extend(self.connections_changed(connections_changed));
         effects
     }
 
@@ -667,8 +887,131 @@ impl Application {
         self.cache_emoji_pictures()
     }
 
+    /// Whether linking a Discord account can start: with none linked, or from
+    /// Manage Accounts, which adds one to those linked.
+    pub(super) fn can_link_discord(&self) -> bool {
+        let state = &self.state;
+        cfg!(feature = "discord")
+            && !state.preview
+            && (!state.discord_linked || state.manage_accounts.is_some())
+    }
+
+    /// Whether a Discord account with this id is linked on this device.
+    pub(super) fn linked_account(&self, id: &str) -> bool {
+        self.state
+            .discord_accounts
+            .iter()
+            .any(|account| account.id == id)
+    }
+
+    /// Leaves what belonged to the Discord account before after another
+    /// became the active one: everything it showed goes, and the new
+    /// account's snapshots fill it in again as they come.
+    pub(super) fn switched_discord(&mut self) -> Vec<Effect> {
+        let active = self.state.discord_active.clone();
+        if !active.is_empty() {
+            let old = DiscordComposers {
+                drafts: self
+                    .state
+                    .drafts
+                    .extract_if(|id, _| Network::of(id) == Network::Discord)
+                    .collect(),
+                replies: self
+                    .state
+                    .compose
+                    .extract_if(|id, _| Network::of(id) == Network::Discord)
+                    .collect(),
+                files: self
+                    .state
+                    .staged
+                    .extract_if(|id, _| Network::of(id) == Network::Discord)
+                    .collect(),
+            };
+            self.discord_composers.insert(active, old);
+        }
+        let state = &mut self.state;
+        state.manage_accounts = None;
+        state.connected_apps = Default::default();
+        state.add_friend = None;
+        state.status_editor = None;
+        state.new_dm = None;
+        state.invite = None;
+        state.join = None;
+        state.discover = None;
+        state.create_server = None;
+        state.inline_invites.clear();
+        state.oauth = None;
+        state.scheduled_event = None;
+        state.gift = None;
+        state.channel_dialog = None;
+        state.leave = None;
+        state.move_sync = None;
+        state.profile_editor = None;
+        state.forwarding = None;
+        state.add_people = None;
+        state.group_edit = None;
+        state.switch_voice = None;
+        state.reactions = None;
+        state.interaction_modal = None;
+        state.select_menu = None;
+        state.profile = None;
+        state.panel_profile = None;
+        state.account_name = None;
+        state.account_username = None;
+        state.username_saving = false;
+        state.username_error = None;
+        state.account_avatar = None;
+        state.account_decoration = None;
+        state.account_nameplate = None;
+        state.account_profile = None;
+        state.discord_presence = None;
+        state.pending_watch = None;
+        state.pending_camera = None;
+        // As in Discord's client, the switch goes Home, to the friends list,
+        // with no way back to the account before's places. What was being
+        // written in its rooms waits above for that account, so none of it
+        // is sent as this one; an edit under way goes.
+        if state
+            .edit
+            .as_ref()
+            .is_some_and(|edit| Network::of(&edit.room) == Network::Discord)
+        {
+            state.edit = None;
+        }
+        state.nav_back.clear();
+        state.nav_forward.clear();
+        state.navigation = Navigation::DirectMessages;
+        state.dm_screen = Some(DmScreen::Friends);
+        let mut effects = self.deselect();
+        effects.extend(self.forget_discord());
+        self.state.discord_linked = true;
+        effects
+    }
+
     /// Forgets the Discord account after it was unlinked.
     pub(super) fn forget_discord(&mut self) -> Vec<Effect> {
+        let dropped = self.drop_voice_recording();
+        self.state
+            .drafts
+            .retain(|id, _| Network::of(id) != Network::Discord);
+        self.state
+            .compose
+            .retain(|id, _| Network::of(id) != Network::Discord);
+        self.state
+            .staged
+            .retain(|id, _| Network::of(id) != Network::Discord);
+        if self
+            .state
+            .sending
+            .as_deref()
+            .is_some_and(|room| Network::of(room) == Network::Discord)
+        {
+            self.state.sending = None;
+            self.sent_draft = None;
+            self.sent_files.clear();
+        }
+        self.forwards
+            .retain(|sent| Network::of(&sent.forwarding.room) != Network::Discord);
         #[cfg(feature = "discord")]
         {
             self.discord = None;
@@ -678,19 +1021,32 @@ impl Application {
         }
         self.state.discord_linked = false;
         self.state.discord_online = false;
+        self.state.username_saving = false;
+        self.state.username_error = None;
+        self.state.call_regions = None;
+        self.state.connected_apps = Default::default();
         self.state.discord_user = None;
         self.state.discord_friends = Arc::default();
         self.state.discord_blocked.clear();
         self.state.discord_ignored = Arc::default();
+        self.state.discord_ignored_list.clear();
+        self.state.recent_mentions = Arc::default();
+        self.state.recent_mentions_query = None;
         self.forget_activity_feed();
+        self.forget_activity_links();
         #[cfg(feature = "discord")]
         {
             self.state.discord_names = None;
         }
         self.state.person_dialog = None;
+        self.state.server_privacy = None;
         self.state.server_settings = None;
         self.state.channel_settings = None;
         self.state.browse = None;
+        self.state.onboarding = None;
+        self.pending_onboarding = None;
+        self.pending_server = None;
+        self.dismissed_onboarding.clear();
         self.state.mfa.clear();
         self.state.friends.clear();
         self.state.friend_requests.clear();
@@ -701,6 +1057,35 @@ impl Application {
         self.state.discord_activities = Default::default();
         self.state.join_sounds.clear();
         self.state.sound_catalog = None;
-        self.show_lists()
+        // Its typers' ends would come from the session that's gone, so
+        // they go now, as Discord's TypingStore empties when it connects.
+        self.state
+            .typing_dms
+            .retain(|room| Network::of(room) != Network::Discord);
+        self.state
+            .typing
+            .retain(|room, _| Network::of(room) != Network::Discord);
+        let mut effects = self.show_lists();
+        effects.extend(dropped);
+        effects
     }
+}
+
+/// Checks a Discord username as Discord's client does before asking whether
+/// it's free, in its order and words: letters, numbers, underscores and
+/// periods only, no two periods together, 2 to 32 characters.
+fn validate_discord_username(username: &str) -> Result<(), &'static str> {
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return Err("Please only use numbers, letters, underscores _ , or periods.");
+    }
+    if username.contains("..") {
+        return Err("Username cannot contain repeating dots.");
+    }
+    if username.len() < 2 || username.len() > 32 {
+        return Err("This must be 2\u{2013}32 characters.");
+    }
+    Ok(())
 }

@@ -29,6 +29,8 @@ use crate::{
 const GALLERY: f32 = 300.0;
 const LINES: f32 = 8.0;
 const AVATAR: f32 = 36.0;
+/// A sticker's picture on the card.
+const STICKER: f32 = 64.0;
 /// No timeline's row: its text's pieces select nothing.
 const NO_ROW: usize = usize::MAX;
 
@@ -43,14 +45,24 @@ pub struct Found {
 
 /// `message` found, laid out once for its card.
 pub fn found(app: &App, message: Arc<ChatMessage>) -> Found {
+    found_marked(app, message, &yapfast_core::search_words::Words::default())
+}
+
+/// `message` found by a search for `words`, which its text highlights.
+pub fn found_marked(
+    app: &App,
+    message: Arc<ChatMessage>,
+    words: &yapfast_core::search_words::Words,
+) -> Found {
     let revealed = &app.timeline.revealed;
-    let body = crate::timeline::body_of(
+    let mut body = crate::timeline::body_of(
         &message,
         crate::theme::rgb(app.theme.mention),
         crate::theme::rgb(app.theme.text),
         crate::theme::rgb(app.theme.muted),
         |spoiler| revealed.contains(&format!("{}/{spoiler}", message.item)),
     );
+    crate::markdown::highlight(&mut body.body, words);
     let now = yapfast_core::clock::now_ms() / 1000;
     let when = if message.timestamp == 0 {
         String::new()
@@ -58,7 +70,7 @@ pub fn found(app: &App, message: Arc<ChatMessage>) -> Found {
         yapfast_core::clock::sent(
             message.timestamp,
             now,
-            app.layout.prefs.twelve_hour_clock,
+            app.layout.prefs.twelve_hour(),
             false,
         )
     };
@@ -77,23 +89,61 @@ pub fn found_view<'a>(
 ) -> Element<'a, Message> {
     let theme = ctx.look.theme;
     let message = &found.message;
+    let words = found_words(ctx, found, Some(52.0), LINES);
+    let face = ctx.face(Face::new(
+        message.avatar.as_deref(),
+        &message.author,
+        AVATAR,
+    ));
+    let content = row![container(face).align_y(Alignment::Start), words]
+        .spacing(12)
+        .padding(12);
+    let (rest, lit, edge) = (theme.chat, theme.hover, theme.line);
+    let card = button(content)
+        .padding(0)
+        .width(Length::Fill)
+        .on_press(jump.clone())
+        .style(controls::outlined_lit_style(rest, lit, edge, edge, 8.0));
+    let jump_button = container(controls::action(theme, "Jump", Kind::Plain, Some(jump)).small())
+        .width(Length::Fill)
+        .padding(8)
+        .align_x(Alignment::End);
+    crate::widgets::Hover::new(card, jump_button).into()
+}
+
+/// What a found message shows beside its avatar: with `head`, its author's
+/// name and when it was sent, that much room kept at their right; then its
+/// text, `lines` lines at most, its stickers, first pictures, poll and
+/// other files' names.
+pub fn found_words<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    found: &'a Found,
+    head: Option<f32>,
+    lines: f32,
+) -> iced::widget::Column<'a, Message> {
+    let theme = ctx.look.theme;
+    let message = &found.message;
     let name_ink = message.color.map_or(theme.text, hex);
-    let mut words = column![
-        container(
-            row![
-                elide(message.author.clone())
-                    .size(15)
-                    .font(SEMIBOLD)
-                    .color(name_ink),
-                elide(found.when.as_str()).size(12).color(theme.muted),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding::ZERO.right(52))
-    ]
-    .spacing(2)
-    .width(Length::Fill);
+    let mut words = column![].spacing(2).width(Length::Fill);
+    if let Some(room) = head {
+        words = words.push(
+            container(
+                row![
+                    elide(message.author.clone())
+                        .size(theme.type_size("names", 15.0))
+                        .font(theme.font("names", SEMIBOLD))
+                        .color(name_ink),
+                    elide(found.when.as_str())
+                        .size(theme.type_size("time", 12.0))
+                        .font(theme.font("time", crate::fonts::REGULAR))
+                        .color(theme.muted),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding::ZERO.right(room)),
+        );
+    }
     if !message.body.trim().is_empty() {
         let body = ctx.body_view(
             &found.body.body,
@@ -105,7 +155,27 @@ pub fn found_view<'a>(
                 ink: theme.text,
             },
         );
-        words = words.push(container(body).max_height(LINE_HEIGHT * LINES).clip(true));
+        words = words.push(container(body).max_height(LINE_HEIGHT * lines).clip(true));
+    }
+    // Its stickers: each picture, small, when it's already here, or else
+    // its name, so a message of a sticker alone isn't an empty card.
+    for sticker in message
+        .attachments
+        .iter()
+        .filter(|attachment| attachment.placement == Placement::Sticker)
+    {
+        words = words.push(match sticker.preview.as_ref() {
+            Some(picture) => ctx.shot(
+                Shot::new(Some(picture), iced::Size::new(STICKER, STICKER))
+                    .animation_kind(crate::layout::AnimationKind::Sticker)
+                    .fit(crate::media::Fit::Contain)
+                    .bare(),
+            ),
+            None => elide(format!("Sticker: {}", sticker.name))
+                .size(14)
+                .color(theme.secondary)
+                .into(),
+        });
     }
     let gallery = Gallery::of(
         &message.attachments[..message.attachments.len().min(FOUND_PICTURES + 4)],
@@ -163,23 +233,5 @@ pub fn found_view<'a>(
             .align_y(Alignment::Center),
         );
     }
-    let face = ctx.face(Face::new(
-        message.avatar.as_deref(),
-        &message.author,
-        AVATAR,
-    ));
-    let content = row![container(face).align_y(Alignment::Start), words]
-        .spacing(12)
-        .padding(12);
-    let (rest, lit, edge) = (theme.chat, theme.hover, theme.line);
-    let card = button(content)
-        .padding(0)
-        .width(Length::Fill)
-        .on_press(jump.clone())
-        .style(controls::outlined_lit_style(rest, lit, edge, edge, 8.0));
-    let jump_button = container(controls::action(theme, "Jump", Kind::Plain, Some(jump)).small())
-        .width(Length::Fill)
-        .padding(8)
-        .align_x(Alignment::End);
-    crate::widgets::Hover::new(card, jump_button).into()
+    words
 }

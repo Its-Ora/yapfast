@@ -26,6 +26,11 @@ const EVENT_BATCH: usize = 64;
 
 #[derive(Clone)]
 pub enum Message {
+    Shortcut(
+        crate::shortcuts::Shortcut,
+        keyboard::key::Physical,
+        keyboard::Modifiers,
+    ),
     Events(Batch),
     /// Whether someone is using the window.
     Away(crate::away::Event),
@@ -36,6 +41,8 @@ pub enum Message {
     /// prompt.
     SignIn(signin::Event),
     Mfa(mfa::Event),
+    /// Manage Accounts (`accounts.rs`).
+    Accounts(crate::accounts::Event),
     /// A command from the test display's control file.
     Control(String),
     /// The timeline: its scrolling, its rows and what's done on them
@@ -80,15 +87,38 @@ pub enum Message {
     /// The delete confirmation's answers, and the masked link question's
     /// (`dialogs.rs`).
     Dialog(crate::dialogs::Event),
+    /// Discord Server Discovery screen (`discover.rs`).
+    Discover(crate::discover::Event),
     /// A key nothing in the window took; as the window hands it on, with
     /// where it is on the keyboard, which tells push to talk's key.
     Key(keyboard::Key, keyboard::Modifiers),
-    Pressed(keyboard::Key, keyboard::Modifiers, keyboard::key::Physical),
+    Pressed(
+        keyboard::Key,
+        keyboard::Modifiers,
+        keyboard::key::Physical,
+        Option<yapfast_iced_kit::field::Typed>,
+    ),
     /// Shift, Ctrl, Alt or the logo key went down or up.
     Modifiers(keyboard::Modifiers),
+    DeleteKey(bool),
+    QuickDelete(std::sync::Arc<str>),
     /// Fallback fonts the shaper wanted are in (`fonts::load_wanted`): the
     /// view is built and its text laid out again.
     FontsLoaded,
+    /// The desktop's light/dark window preference, initially and on change.
+    SystemTheme(iced::theme::Mode),
+    /// The quarter-second theme trial countdown.
+    ThemeTrialTick(std::time::Instant),
+    /// The trial banner's Keep (`true`) or Revert (`false`).
+    ThemeTrial(bool),
+    /// Twice a second while `--theme-dev` watches a folder.
+    ThemeDevTick,
+    /// Frame tick for declared `Slot::Accent` colour animations.
+    ThemeAccentTick(std::time::Instant),
+    ThemeCaptured(std::time::Instant, Option<iced::window::Screenshot>),
+    ThemeFadeFinished(std::time::Instant),
+    /// A retained conversation reached the end of its theme transition.
+    ThemeTransitionDone(std::time::Instant),
     /// Nothing to do: a click a backdrop takes.
     Nothing,
     /// The header's bell: the open channel's notification choices.
@@ -123,12 +153,14 @@ pub enum Message {
     /// Something done to the call or in it (`call/`).
     Call(crate::call::Event),
     /// Something done in Settings (`settings/`).
-    Settings(crate::settings::Event),
+    Settings(Box<crate::settings::Event>),
     /// The update check's, which runs with Settings closed.
     Updates(crate::updates::Event),
     /// The keybinds' watcher told where they work, or of a toggling one's
     /// press, by the watch's count.
     Keybinds(u64, crate::keybinds::Told),
+    /// A push-to-talk keybind went down or came up while in a call.
+    PushToTalk(bool),
     /// Something done in a server's settings (`server_settings/`).
     ServerSettings(crate::server_settings::Event),
     /// Something done in the invite, join, channel or leave dialog
@@ -144,9 +176,12 @@ pub enum Message {
     /// The thread beside the channel, or the New Thread form (`thread.rs`).
     Thread(crate::thread::Event),
     Popover(crate::header_popovers::Event),
+    /// Peeking at a row of the sidebar while Alt is held (`peek.rs`).
+    Peek(crate::peek::Event),
     Modal(crate::bot_modal::Event),
     Forum(crate::forum::Event),
     BrowseChannels(crate::browse_channels::Event),
+    Onboarding(crate::onboarding::Event),
     Search(crate::search::Event),
     /// The keys go to the field with this id.
     Focus(&'static str),
@@ -155,6 +190,10 @@ pub enum Message {
     Shell(crate::shell::Event),
     /// The window's own title bar (`window_bar.rs`).
     Bar(crate::window_bar::Event),
+}
+
+pub fn settings(event: crate::settings::Event) -> Message {
+    Message::Settings(Box::new(event))
 }
 
 /// The backend's events, up to [`EVENT_BATCH`] at a time; iced applies all

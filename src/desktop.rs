@@ -12,9 +12,13 @@ use std::{
 };
 
 use yapfast_core::{chat::Alert, runtime::BackgroundRuntime};
-use yapfast_iced::{Heard, Offered, Tell, TrayChoice, UpdateChoices, UpdateStatus, UpdatesShown};
+use yapfast_iced::{
+    Autostart, Heard, IconChoice, IconTarget, Offered, Tell, TrayChoice, UpdateChoices,
+    UpdateStatus, UpdatesShown,
+};
 
 use crate::{
+    icon::Artwork,
     keybinds, paste,
     update::{
         self, Outcome, Release, Version,
@@ -32,6 +36,8 @@ pub struct Shell {
     updates: Arc<Mutex<Updating>>,
     /// Where pasted pictures are saved, until Yapfast closes.
     pasted: Arc<Mutex<Option<tempfile::TempDir>>>,
+    #[cfg(target_os = "linux")]
+    taskbar: Mutex<Option<crate::taskbar::Badge>>,
 }
 
 /// What the last look at the releases found, and an update under way. The
@@ -45,17 +51,10 @@ struct Updating {
     /// and a finished one is replaced by the next.
     look: Option<yapfast_core::runtime::BackgroundTask<()>>,
     install: Option<yapfast_core::runtime::BackgroundTask<()>>,
-    installing: Option<Installing>,
+    installing: Option<Arc<Progress>>,
     install_error: String,
     /// An update that is ready for `main` to finish once the window closes.
     prepared: Option<Prepared>,
-}
-
-/// An update being downloaded.
-struct Installing {
-    progress: Arc<Progress>,
-    /// The half-downloaded file, removed when the update is cancelled.
-    part: PathBuf,
 }
 
 impl Shell {
@@ -71,13 +70,27 @@ impl Shell {
             tell: OnceLock::new(),
             updates: Arc::default(),
             pasted: Arc::default(),
+            #[cfg(target_os = "linux")]
+            taskbar: Mutex::default(),
         })
     }
 
-    /// The window closed for good: pasted pictures go. The window keeps
-    /// this shell until the process ends, so nothing drops them.
+    /// The window closed for good. The window keeps this shell until the
+    /// process ends, so release what the next start needs here.
     pub fn closed(&self) {
         drop(self.pasted.lock().map(|mut folder| folder.take()));
+        #[cfg(target_os = "linux")]
+        if let Ok(mut taskbar) = self.taskbar.lock() {
+            drop(taskbar.take());
+        }
+        // On Windows the replacement starts before this process exits.
+        #[cfg(windows)]
+        drop(std::mem::take(
+            &mut *self
+                .instance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ));
     }
 
     /// The update downloaded and checked, for `main` to finish.
@@ -98,6 +111,29 @@ impl Shell {
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn the_replacement_can_claim_the_folder_before_the_old_process_exits() {
+    use crate::instance::{Start, claim};
+
+    let root = tempfile::tempdir().expect("data folder");
+    let claim = || claim(root.path(), true, false, None);
+    let Start::Run(instance) = claim() else {
+        panic!("the first start runs");
+    };
+    let shell = Shell::new(
+        Arc::new(BackgroundRuntime::new().expect("background workers")),
+        false,
+        instance,
+    );
+    yapfast_iced::Desktop::start(&*shell, Arc::new(|_| {}));
+    assert!(matches!(claim(), Start::Handed));
+
+    shell.closed();
+
+    assert!(matches!(claim(), Start::Run(_)));
+}
+
 /// The tray, as `tray::Tray`.
 struct Tray(crate::tray::Tray);
 
@@ -108,6 +144,10 @@ impl yapfast_iced::Tray for Tray {
 
     fn show(&self, unread: bool, call: bool) {
         self.0.show(crate::tray::Shown { unread, call });
+    }
+
+    fn set_icon(&self, root: &Path, source: IconTarget, choice: &IconChoice) {
+        self.0.set_icon(&Artwork::load(root, source, choice));
     }
 }
 
@@ -125,6 +165,8 @@ impl yapfast_iced::Desktop for Shell {
     }
 
     fn start(&self, tell: Tell) {
+        #[cfg(target_os = "linux")]
+        watch_wayland_drops(tell.clone());
         let _ = self.tell.set(tell.clone());
         self.instance
             .lock()
@@ -137,15 +179,25 @@ impl yapfast_iced::Desktop for Shell {
             });
     }
 
-    fn tray(&self, tell: Tell) -> Option<Box<dyn yapfast_iced::Tray>> {
-        let tray = crate::tray::Tray::start(Arc::new(move |choice| {
+    fn tray(
+        &self,
+        tell: Tell,
+        root: &Path,
+        source: IconTarget,
+        choice: &IconChoice,
+    ) -> Option<Box<dyn yapfast_iced::Tray>> {
+        let artwork = Artwork::load(root, source, choice);
+        let chosen = Arc::new(move |choice| {
             tell(Heard::Tray(match choice {
                 crate::tray::Choice::Open => TrayChoice::Open,
                 crate::tray::Choice::Disconnect => TrayChoice::Disconnect,
+                crate::tray::Choice::CheckForUpdates => TrayChoice::CheckForUpdates,
+                crate::tray::Choice::Restart => TrayChoice::Restart,
                 crate::tray::Choice::Quit => TrayChoice::Quit,
                 crate::tray::Choice::Available => TrayChoice::Available,
             }));
-        }))?;
+        });
+        let tray = crate::tray::Tray::start(chosen, &artwork)?;
         Some(Box::new(Tray(tray)))
     }
 
@@ -175,19 +227,31 @@ impl yapfast_iced::Desktop for Shell {
             .map(|pointer| Box::new(pointer) as Box<dyn yapfast_iced::PointerAt>)
     }
 
-    fn decorate(&self, window: &dyn yapfast_iced::Window, tell: Tell) {
-        #[cfg(windows)]
-        if let Ok(handle) = window.window_handle()
-            && let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw()
-        {
-            crate::icon::set_on(handle.hwnd.get());
+    fn blur_behind(
+        &self,
+        window: &dyn yapfast_iced::Window,
+        backdrop: Option<yapfast_iced::Backdrop>,
+        fresh: bool,
+    ) -> Option<bool> {
+        crate::blur::ask(window, backdrop, fresh)
+    }
+
+    #[cfg(windows)]
+    fn taskbar_unread(&self, window: &dyn yapfast_iced::Window, unread: u8) {
+        if let Some(hwnd) = win32(window) {
+            crate::icon::set_taskbar(hwnd, unread);
         }
-        #[cfg(target_os = "linux")]
-        watch_wayland_drops(window, tell);
-        #[cfg(not(target_os = "linux"))]
-        let _ = tell;
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = window;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn launcher_unread(&self, unread: i64) {
+        if !self.preview
+            && let Ok(mut taskbar) = self.taskbar.lock()
+        {
+            taskbar
+                .get_or_insert_with(crate::taskbar::Badge::start)
+                .show(unread);
+        }
     }
 
     fn window_place(&self, window: &dyn yapfast_iced::Window) -> Option<[i32; 2]> {
@@ -239,22 +303,65 @@ impl yapfast_iced::Desktop for Shell {
         }
     }
 
-    fn window_icon(&self) -> Option<(Vec<u8>, u32, u32)> {
-        #[cfg(target_os = "linux")]
-        {
-            let icon = crate::icon::window_icon()?;
-            Some((icon.pixels, icon.width, icon.height))
+    #[cfg(target_os = "linux")]
+    fn window_icon(&self, root: &Path, choice: &IconChoice) -> Option<(Vec<u8>, u32, u32)> {
+        let icon = Artwork::load(root, IconTarget::Application, choice).window(64)?;
+        Some((icon.pixels, icon.width, icon.height))
+    }
+
+    #[cfg(windows)]
+    fn set_window_icon(
+        &self,
+        window: &dyn yapfast_iced::Window,
+        root: &Path,
+        choice: &IconChoice,
+        unread: u8,
+    ) {
+        if let Some(window) = win32(window) {
+            crate::icon::set_on(
+                window,
+                &Artwork::load(root, IconTarget::Application, choice),
+                unread,
+            );
         }
-        #[cfg(not(target_os = "linux"))]
-        None
     }
 
-    fn autostart(&self) -> Option<bool> {
-        (crate::autostart::SUPPORTED && !self.preview).then(crate::autostart::enabled)
+    fn supports_desktop_icons(&self) -> bool {
+        cfg!(any(windows, target_os = "linux"))
     }
 
-    fn set_autostart(&self, on: bool) -> Result<(), String> {
-        crate::autostart::set(on).map_err(|error| error.to_string())
+    #[cfg(any(windows, target_os = "linux"))]
+    fn icon_preview(
+        &self,
+        root: &Path,
+        target: IconTarget,
+        choice: &IconChoice,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        let artwork = Artwork::load(root, target, choice);
+        if *choice == IconChoice::Custom && !matches!(artwork, Artwork::Custom(_)) {
+            return None;
+        }
+        let icon = match target {
+            IconTarget::Application => artwork.window(48),
+            IconTarget::Tray => artwork.tray(48, false),
+        }?;
+        Some((icon.pixels, icon.width, icon.height))
+    }
+
+    fn prepare_icon(&self, path: &Path) -> Result<Vec<u8>, String> {
+        crate::icon::prepare(path)
+    }
+
+    fn save_icon(&self, root: &Path, target: IconTarget, png: &[u8]) -> Result<(), String> {
+        crate::icon::save(root, target, png)
+    }
+
+    fn autostart(&self) -> Option<Autostart> {
+        (crate::autostart::SUPPORTED && !self.preview).then(crate::autostart::mode)
+    }
+
+    fn set_autostart(&self, mode: Autostart) -> Result<(), String> {
+        crate::autostart::set(mode).map_err(|error| error.to_string())
     }
 
     fn discord_links(&self, root: &Path) -> Option<bool> {
@@ -272,6 +379,19 @@ impl yapfast_iced::Desktop for Shell {
 
     fn release_memory(&self) {
         release_memory();
+    }
+
+    fn reduced_motion(&self) -> Option<bool> {
+        crate::motion::reduced()
+    }
+
+    fn system_idle(&self) -> Option<std::time::Duration> {
+        crate::idle::time()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn color_schemes(&self) -> Option<yapfast_iced::ColorSchemes> {
+        Some(crate::color_scheme::changes())
     }
 
     fn paste_reader(&self) -> Option<yapfast_iced::PasteReader> {
@@ -319,36 +439,44 @@ fn win32(window: &dyn yapfast_iced::Window) -> Option<windows_sys::Win32::Founda
     }
 }
 
-/// Files dragged over a Wayland window, which winit doesn't follow there,
-/// through a data device of the shared `drop` module's own.
+/// Files dragged over a Wayland window, through Iced's clipboard device.
 #[cfg(target_os = "linux")]
-fn watch_wayland_drops(window: &dyn yapfast_iced::Window, tell: Tell) {
-    use raw_window_handle::RawDisplayHandle;
-    static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Ok(display) = window.display_handle() else {
-        return;
-    };
-    let RawDisplayHandle::Wayland(display) = display.as_raw() else {
-        return;
-    };
-    // One device for the seat serves every window made again.
-    if WATCHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    // SAFETY: winit's display stays connected while its event loop runs,
-    // which is as long as Yapfast does.
-    unsafe {
-        crate::drop::wayland::watch(display.display, move |drag| {
-            use yapfast_iced::Drag;
-            let drag = match drag {
-                crate::drop::Drag::Entered => Drag::Entered,
-                crate::drop::Drag::Left => Drag::Left,
-                crate::drop::Drag::Dropped(files) => Drag::Dropped(files),
-                crate::drop::Drag::Moved { x, y } => Drag::Moved(x, y),
-            };
-            tell(Heard::Drag(drag));
-        });
-    }
+fn watch_wayland_drops(tell: Tell) {
+    use smithay_clipboard::FileDrop;
+    use yapfast_iced::Drag;
+
+    smithay_clipboard::on_file_drop(move |event| {
+        let drag = match event {
+            FileDrop::Entered { x, y } => {
+                tell(Heard::Drag(Drag::Moved(x, y)));
+                Drag::Entered
+            }
+            FileDrop::Moved { x, y } => Drag::Moved(x, y),
+            FileDrop::Left => Drag::Left,
+            FileDrop::Dropped(uris) => {
+                let report = tell.clone();
+                // Checking a file on a mounted filesystem can block.
+                let checked = std::thread::Builder::new()
+                    .name("yapfast-drop".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || {
+                        let files = paste::files(&uris);
+                        let drag = if files.is_empty() {
+                            Drag::Left
+                        } else {
+                            Drag::Dropped(files)
+                        };
+                        report(Heard::Drag(drag));
+                    });
+                if let Err(error) = checked {
+                    tracing::warn!(%error, "could not check dropped files");
+                    return tell(Heard::Drag(Drag::Left));
+                }
+                return;
+            }
+        };
+        tell(Heard::Drag(drag));
+    });
 }
 
 /// Gives back memory freed with the window: glibc's free heap on Linux; the
@@ -475,7 +603,7 @@ impl yapfast_iced::Updates for Shell {
             },
         };
         if let Some(installing) = &updating.installing {
-            let (stage, fraction) = installing.progress.read();
+            let (stage, fraction) = installing.read();
             (shown.install_text, shown.install_progress) = match (stage, fraction) {
                 (Stage::Starting, _) => ("Preparing…".to_owned(), -1.0),
                 (Stage::Downloading, Some(done)) => {
@@ -484,6 +612,7 @@ impl yapfast_iced::Updates for Shell {
                 (Stage::Downloading, None) => ("Downloading".to_owned(), -1.0),
                 (Stage::Testing, _) => ("Checking the update…".to_owned(), -1.0),
                 (Stage::Installing, _) => ("Restarting…".to_owned(), 1.0),
+                (Stage::Cancelled, _) => (String::new(), -1.0),
             };
             shown.can_cancel = matches!(stage, Stage::Starting | Stage::Downloading);
         } else if updating.prepared.is_some() {
@@ -538,13 +667,20 @@ impl yapfast_iced::Updates for Shell {
             self.updates.clone(),
             self.tell.get().cloned(),
         );
-        let part = target.part();
         let reading = progress.clone();
         updating.install = Some(self.runtime.spawn(async move {
-            let result = install::prepare(&runtime, &client, &release, &target, reading).await;
+            let result =
+                install::prepare(&runtime, &client, &release, &target, reading.clone()).await;
             let mut updating = shared
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !updating
+                .installing
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &reading))
+            {
+                return;
+            }
             updating.installing = None;
             match result {
                 Ok(prepared) => {
@@ -561,7 +697,7 @@ impl yapfast_iced::Updates for Shell {
                 tell(Heard::Updates);
             }
         }));
-        updating.installing = Some(Installing { progress, part });
+        updating.installing = Some(progress);
         drop(updating);
         self.tell(Heard::Updates);
     }
@@ -571,22 +707,13 @@ impl yapfast_iced::Updates for Shell {
         let Some(installing) = &updating.installing else {
             return;
         };
-        let (stage, _) = installing.progress.read();
         // Past the download, the new version is being tried, and goes on.
-        if !matches!(stage, Stage::Starting | Stage::Downloading) {
+        if !installing.cancel() {
             return;
         }
-        let part = installing.part.clone();
         updating.installing = None;
         updating.install = None;
         drop(updating);
-        // The download's file closes as its task stops, a moment from now.
-        let _ = std::thread::Builder::new()
-            .name("yapfast-update-cancel".into())
-            .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                let _ = std::fs::remove_file(&part);
-            });
         self.tell(Heard::Updates);
     }
 
@@ -597,10 +724,7 @@ impl yapfast_iced::Updates for Shell {
 
 impl yapfast_iced::PointerAt for crate::drop::Pointer {
     fn at(&self) -> Option<(f64, f64)> {
-        match crate::drop::Pointer::at(self)? {
-            crate::drop::Drag::Moved { x, y } => Some((x, y)),
-            _ => None,
-        }
+        crate::drop::Pointer::at(self)
     }
 }
 

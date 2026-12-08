@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use iced::{
     Subscription,
+    futures::{Stream, StreamExt, stream},
     keyboard::{self, key},
 };
 
@@ -18,25 +19,49 @@ impl App {
     pub fn subscription(&self) -> Subscription<Message> {
         let keys = keyboard::listen().filter_map(|event| match event {
             keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key::Named::Delete),
+                repeat: true,
+                ..
+            } => None,
+            // Ctrl+Shift+T held turns a theme off once.
+            keyboard::Event::KeyPressed {
                 key,
                 modifiers,
                 physical_key,
+                repeat: true,
                 ..
-            } => Some(Message::Pressed(key, modifiers, physical_key)),
+            } if turns_theme_off(&key, physical_key, modifiers) => None,
+            keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                physical_key,
+                text,
+                ..
+            } => {
+                let typed =
+                    yapfast_iced_kit::field::Typed::from_key_text(&key, modifiers, text.as_deref());
+                Some(Message::Pressed(key, modifiers, physical_key, typed))
+            }
             keyboard::Event::ModifiersChanged(modifiers) => Some(Message::Modifiers(modifiers)),
+            _ => None,
+        });
+        // The composer can consume Delete as a text edit. Still track the
+        // key for a click in either timeline.
+        let delete_key = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key::Named::Delete),
+                repeat: false,
+                ..
+            }) => Some(Message::DeleteKey(true)),
+            iced::Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(key::Named::Delete),
+                ..
+            }) => Some(Message::DeleteKey(false)),
             _ => None,
         });
         let fonts = Subscription::run(fonts::wakes).map(|()| Message::FontsLoaded);
         let drops = iced::event::listen_with(|event, _, _| match event {
             iced::Event::Window(event) => crate::uploads::drops(&event),
-            _ => None,
-        });
-        // What the overlays are placed by: the window's size as it is,
-        // not as it was asked for.
-        let sizes = iced::event::listen_with(|event, _, _| match event {
-            iced::Event::Window(
-                iced::window::Event::Resized(size) | iced::window::Event::Opened { size, .. },
-            ) => Some(Message::Shell(crate::shell::Event::Resized(size))),
             _ => None,
         });
         // Ctrl with + or - zooms wherever the keys are.
@@ -53,13 +78,59 @@ impl App {
         });
         let mut subscriptions = vec![
             keys,
+            delete_key,
             fonts,
+            system_theme(),
             drops,
-            sizes,
-            zooms,
-            crate::window_bar::history_keys(),
             Self::shell_subscription(),
         ];
+        if !self.recording_keybind() {
+            subscriptions.extend([zooms, crate::window_bar::history_keys()]);
+        }
+        // `--theme-dev`: its folder looked at twice a second, as Slint's,
+        // off the window's thread; a message comes only when it changed.
+        if let Some(folder) = self.themes.dev_folder() {
+            subscriptions.push(
+                Subscription::run_with(folder.to_path_buf(), |folder| {
+                    crate::themes::dev_saves(folder.clone())
+                })
+                .map(|()| Message::ThemeDevTick),
+            );
+        }
+        if self.themes.trial().is_some() {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(250)).map(Message::ThemeTrialTick));
+        }
+        let ctx = self.ctx();
+        if self
+            .win
+            .settings
+            .get()
+            .is_some_and(|settings| settings.section() == crate::settings::Section::Advanced)
+        {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(2))
+                    .map(|_| super::settings(crate::settings::Event::LogTick)),
+            );
+        }
+        // A theme's status line or top bar with the time looks at the clock
+        // every ten seconds, as Slint's does.
+        if self.themes.chrome(&self.theme.id).is_some_and(shows_time) {
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(10)).map(|_| Message::Nothing));
+        }
+        // Asked at the animation's own time, so a `repeat: once` accent
+        // stops ticking once it has played.
+        let accent_elapsed = self.accent_started.elapsed().as_secs_f32() * 1000.0;
+        if let Some((_, Some(every))) = crate::theme_effects::accent_animation(
+            &self.themes,
+            &self.theme.id,
+            accent_elapsed,
+            ctx.pace,
+            ctx.plays,
+        ) {
+            subscriptions.push(iced::time::every(every).map(Message::ThemeAccentTick));
+        }
         // A look at the releases every six hours while the check is on.
         if self.layout.prefs.check_for_updates {
             subscriptions.push(
@@ -72,10 +143,42 @@ impl App {
                 Message::Shell(crate::shell::Event::Heard(crate::desktop::Heard::Updates))
             }));
         }
+        // Ctrl+Shift+T turns a theme off wherever the keys are: a field
+        // (the composer has the keys from the start) takes the press, and
+        // `keyboard::listen` hears only presses nothing took.
+        subscriptions.push(iced::event::listen_with(|event, status, _| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                repeat: false,
+                ..
+            }) if status == iced::event::Status::Captured
+                && turns_theme_off(&key, physical_key, modifiers) =>
+            {
+                Some(Message::Pressed(
+                    keyboard::Key::Character("t".into()),
+                    modifiers,
+                    physical_key,
+                    None,
+                ))
+            }
+            _ => None,
+        }));
         // Ctrl+K opens the quick switcher wherever the keys are, and Ctrl+F
         // or Ctrl+Shift+F goes to the conversation's search, as Discord's
         // binds are: Ctrl+F fills in a server channel's `in:` first.
-        if crate::signin::workspace(self) {
+        if crate::signin::workspace(self) && !self.recording_keybind() {
+            subscriptions.push(iced::event::listen_with(|event, status, _| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    repeat: false,
+                    ..
+                }) => crate::shortcuts::heard(&key, physical_key, modifiers, status),
+                _ => None,
+            }));
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
@@ -124,10 +227,22 @@ impl App {
             );
         }
         subscriptions.extend(crate::arrange::arrange_subscription(self));
+        subscriptions.extend(crate::rail::drag_subscription(self));
         subscriptions.extend(crate::uploads::follow_subscription(self));
+        if shown {
+            subscriptions.extend(crate::typing::subscription(self));
+        }
         subscriptions.push(crate::away::away_subscription(self));
+        subscriptions.extend(crate::peek::subscription(self));
+        subscriptions.extend(crate::menus::subscription(self));
+        subscriptions.extend(crate::profile::editor::styles_subscription(self));
         subscriptions.push(crate::keybinds::window_talk_keys());
-        if self.call.grab.is_some() {
+        if self.client.state().voice.active()
+            && self.layout.voice.input_mode == crate::layout::InputMode::PushToTalk
+        {
+            subscriptions.push(Subscription::run(push_to_talk_events).map(Message::PushToTalk));
+        }
+        if self.call.grab.is_some() || self.call.resize.is_some() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
                     Some(Message::Call(crate::call::Event::DragTo(position)))
@@ -148,6 +263,18 @@ impl App {
     }
 }
 
+/// Whether the keys are Ctrl+Shift+T, which turns a theme package off.
+fn turns_theme_off(
+    key: &keyboard::Key,
+    physical: key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> bool {
+    modifiers.control()
+        && modifiers.shift()
+        && !modifiers.alt()
+        && is_letter(key, physical, "t", key::Code::KeyT)
+}
+
 /// The key of a shortcut's letter, `letter` in lower case: that letter in
 /// the keyboard's layout, or in a layout without Latin letters (Cyrillic,
 /// Greek, Thai), the key in its place, `code`.
@@ -162,9 +289,60 @@ fn is_letter(key: &keyboard::Key, physical: key::Physical, letter: &str, code: k
     }
 }
 
+/// Whether a theme's chrome shows the time anywhere: its status line or its
+/// top bar.
+fn shows_time(chrome: &yapfast_core::themes::chrome::Chrome) -> bool {
+    chrome
+        .status_line
+        .as_ref()
+        .is_some_and(|line| line.text.contains("{time}"))
+        || chrome.topbar.as_ref().is_some_and(|bar| bar.shows_time())
+}
+
+/// Yields push-to-talk key transitions while in a call in push-to-talk mode.
+fn push_to_talk_events() -> impl iced::futures::Stream<Item = bool> {
+    iced::futures::stream::unfold(
+        (
+            yapfast_core::push_to_talk::changes(),
+            yapfast_core::push_to_talk::held(),
+        ),
+        |(mut changes, mut last)| async move {
+            loop {
+                changes.changed().await.ok()?;
+                let held = yapfast_core::push_to_talk::held();
+                if held != last {
+                    last = held;
+                    return Some((held, (changes, last)));
+                }
+            }
+        },
+    )
+}
+
+/// The desktop's light or dark, as it is and as it changes: winit's, except
+/// on Linux, where winit doesn't say and the desktop portal does.
+fn system_theme() -> Subscription<Message> {
+    if cfg!(target_os = "linux") {
+        Subscription::run(desktop_color_schemes).map(Message::SystemTheme)
+    } else {
+        iced::system::theme_changes().map(Message::SystemTheme)
+    }
+}
+
+fn desktop_color_schemes() -> impl Stream<Item = iced::theme::Mode> {
+    crate::desktop::desktop()
+        .color_schemes()
+        .unwrap_or_else(|| stream::empty().boxed())
+        .map(|mode| match mode {
+            yapfast_core::themes::Mode::Light => iced::theme::Mode::Light,
+            yapfast_core::themes::Mode::Dark => iced::theme::Mode::Dark,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use iced::keyboard::{Key, key};
+    use yapfast_core::themes::chrome::{Chrome, TopBar};
 
     use super::is_letter;
 
@@ -199,5 +377,16 @@ mod tests {
             "f",
             key::Code::KeyF
         ));
+    }
+
+    #[test]
+    fn a_top_bar_with_the_time_keeps_the_clock_going() {
+        let mut chrome = Chrome::default();
+        assert!(!super::shows_time(&chrome));
+        chrome.topbar = Some(TopBar {
+            right: "{time}".into(),
+            ..TopBar::default()
+        });
+        assert!(super::shows_time(&chrome));
     }
 }

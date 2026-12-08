@@ -30,7 +30,7 @@ use crate::{
         Event, History, MAX_PREVIEW_DOWNLOAD_BYTES, MentionGroup, Notification, OutgoingFile,
         Picture, Placement, Poll, PollAnswer, Profile, ProfileBadge, ProfileBadgeLevel,
         ProfileConnection, ProfileFriend, ProfileRole, ProfileServer, Reaction, Reply, Role,
-        SearchHit, ThreadLink, Topic, Video, VideoCommand, VoicePlayback, plain_snippet,
+        SearchHit, ThreadLink, Topic, Video, VideoCommand, VoicePlayback,
     },
     discord::{self, KEPT_CHANNELS, KEPT_MESSAGES},
     mention::{Mentioned, Target},
@@ -42,6 +42,7 @@ mod app_commands;
 mod audit_log;
 mod channels;
 mod commands;
+mod connected_apps;
 mod expressions;
 mod gifs;
 mod interactions;
@@ -61,6 +62,27 @@ pub use open_channel::{Load, OpenChannel};
 
 /// Discord's message length limit without Nitro, in characters.
 pub const MAX_CHARS: usize = 2000;
+
+/// The longest message the linked account may send, in characters, by its
+/// Nitro; see [`yapfast_discord::api::message_limit`].
+fn max_chars(discord: &Discord) -> usize {
+    let premium = discord
+        .snapshots()
+        .borrow()
+        .account
+        .as_ref()
+        .map_or(0, |account| account.premium_type);
+    yapfast_discord::api::message_limit(premium)
+}
+
+/// Why a message can't go: it's empty or over `limit` characters.
+fn too_long(limit: usize) -> &'static str {
+    if limit > MAX_CHARS {
+        "Discord messages must contain text and be at most 4,000 characters."
+    } else {
+        "Discord messages must contain text and be at most 2,000 characters."
+    }
+}
 /// How long someone shows as typing after Discord says they started.
 const TYPING: Duration = Duration::from_secs(10);
 /// How often Discord hears that this account is still typing.
@@ -93,6 +115,11 @@ pub enum Done {
         id: String,
         result: Result<Option<DiscordReply>, String>,
     },
+    UploadProgress {
+        room: String,
+        nonce: String,
+        percent: u8,
+    },
     Sent {
         room: String,
         nonce: String,
@@ -114,12 +141,17 @@ pub enum Done {
         pinned: bool,
         result: Result<(), String>,
     },
+    EmbedsSuppressed {
+        room: String,
+        result: Result<Message, String>,
+    },
     Picture {
         room: String,
         url: String,
         picture: Option<Arc<Picture>>,
     },
     Image {
+        request: u64,
         room: String,
         item: String,
         index: usize,
@@ -136,8 +168,6 @@ pub enum Done {
     },
     /// An action failed; the reason is for the person.
     Failed { room: String, message: String },
-    /// Someone may have stopped typing.
-    Typing { room: String },
     /// A channel opened a while ago; its member list should have come by now.
     MembersLate { room: String },
 }
@@ -147,6 +177,7 @@ pub(crate) enum Wake {
     Snapshot(Option<Arc<Snapshot>>),
     Live(Option<Result<Live, RecvError>>),
     Finished(Done),
+    TypingExpired,
     /// Time to put changed channels on disk.
     Save,
     Video(crate::playback::Wake),
@@ -236,6 +267,10 @@ impl Chat {
             }
             Command::Discord(DiscordCommand::CancelPictures(urls)) => {
                 self.pictures.cancel(&urls);
+                return;
+            }
+            Command::Discord(DiscordCommand::Reconnect) => {
+                self.discord.reconnect();
                 return;
             }
             Command::Discord(DiscordCommand::PrefetchPictures(urls)) => {
@@ -397,8 +432,8 @@ impl Chat {
         self.voice_message = Some(player);
     }
 
-    /// Plays an attachment's video in place of its poster, as it downloads,
-    /// in place of any other.
+    /// Plays an attachment's video in place of its poster, or a sound
+    /// file in its card, as it downloads, in place of any other.
     fn play_video(
         &mut self,
         room: String,
@@ -413,7 +448,9 @@ impl Chat {
             room,
             item,
             index,
+            audio: false,
             frames: None,
+            played_ms: None,
             duration_ms: None,
             size: None,
             loading: true,
@@ -424,17 +461,26 @@ impl Chat {
             volume: self.video_sound.0,
             error: None,
         };
+        // A sound file plays from the file itself, as a video does.
         let found = self
             .channels
             .shown_mut(&video.room)
             .and_then(|channel| channel.attachment(&video.item, index))
-            .and_then(|attachment| Some((attachment.video_url.clone()?, attachment.size)));
-        let Some((url, size)) = found else {
+            .and_then(|attachment| {
+                let url = match &attachment.video_url {
+                    Some(url) => url.clone(),
+                    None if attachment.audio => attachment.url.to_string(),
+                    None => return None,
+                };
+                Some((url, attachment.size, attachment.audio))
+            });
+        let Some((url, size, audio)) = found else {
             video.loading = false;
             video.error = Some("This video is no longer available.".into());
             let _ = events.send(Event::Video(Some(video)));
             return;
         };
+        video.audio = audio;
         let directory = yapfast_discord::cache::videos()
             .unwrap_or_else(|| std::env::temp_dir().join("yapfast-videos"));
         let discord = self.discord.clone();
@@ -446,7 +492,7 @@ impl Chat {
             video.clone(),
             &directory,
             size,
-            frame,
+            if audio { None } else { Some(frame) },
             speakers,
             fetch,
         ) {
@@ -457,7 +503,11 @@ impl Chat {
             Err(error) => {
                 tracing::warn!(error = format!("{error:#}"), "could not play a video");
                 video.loading = false;
-                video.error = Some("Yapfast couldn't play this video.".into());
+                video.error = Some(if audio {
+                    "Yapfast couldn't play this file.".into()
+                } else {
+                    "Yapfast couldn't play this video.".into()
+                });
                 let _ = events.send(Event::Video(Some(video)));
             }
         }
@@ -465,11 +515,13 @@ impl Chat {
 
     /// Waits for Discord. Cancel safe: the chat actor handles what it returns.
     pub(crate) async fn wait(&mut self) -> Wake {
+        let typing_deadline = self.channels.typing_deadline;
         tokio::select! {
             snapshot = changed(&mut self.states) => Wake::Snapshot(snapshot),
             event = next_live(&mut self.live) => Wake::Live(event),
             Some(finished) = self.finished.recv() => Wake::Finished(finished),
             _ = self.saving.tick() => Wake::Save,
+            () = wait_for_typing_expiry(typing_deadline) => Wake::TypingExpired,
             wake = next_video(&mut self.video) => Wake::Video(wake),
             report = next_voice_message(&mut self.voice_message) => Wake::VoiceMessage(report),
         }
@@ -492,14 +544,17 @@ impl Chat {
                     channel.refresh(&self.discord, &self.done);
                 }
                 self.online = online;
-                // A thread a message leads to shows its new count on the link.
+                // Refresh collapsed messages and thread links when their snapshot data changes.
                 for channel in self
                     .channels
                     .open
                     .iter_mut()
                     .chain(&mut self.channels.aside)
                 {
-                    if channel.loaded && channel.links_changed(&snapshot) {
+                    if channel.loaded
+                        && (channel.message_visibility_changed(&snapshot)
+                            || channel.links_changed(&snapshot))
+                    {
                         render::publish(channel, &self.discord, &self.done, events);
                     }
                 }
@@ -521,6 +576,7 @@ impl Chat {
                 );
             }
             Wake::Save => self.channels.save(),
+            Wake::TypingExpired => self.channels.expire_typing(Instant::now(), events),
             Wake::Video(wake) => {
                 if let Some(playback) = &mut self.video {
                     playback.handle(wake);
@@ -541,6 +597,13 @@ impl Chat {
             }
             Wake::Snapshot(None) | Wake::Live(None) => {}
         }
+    }
+}
+
+async fn wait_for_typing_expiry(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -160,6 +160,24 @@ fn a_colon_word_suggests_emoji_and_enter_takes_the_first() {
 }
 
 #[test]
+fn standalone_regional_indicators_can_be_inserted_from_suggestions() {
+    let (mut app, _folder) = preview();
+    interact(&mut app, |ui| {
+        ui.click(Id::new(COMPOSER)).expect("the composer");
+        ui.typewrite(":regional_indicator_f");
+    });
+    let first = &app.composer.suggest.emoji[0];
+    assert_eq!(first.name, ":regional_indicator_f:");
+    assert_eq!(first.key, "🇫");
+    interact(&mut app, |ui| {
+        ui.click(Id::new(COMPOSER)).expect("the composer");
+        ui.tap_key(keyboard::Key::Named(key::Named::End));
+        ui.tap_key(keyboard::Key::Named(key::Named::Enter));
+    });
+    assert_eq!(app.composer.draft.text(), "🇫 ");
+}
+
+#[test]
 fn up_on_the_first_suggestion_goes_round_to_the_last() {
     let (mut app, _folder) = preview();
     interact(&mut app, |ui| {
@@ -191,24 +209,26 @@ fn up_on_the_first_suggestion_goes_round_to_the_last() {
 }
 
 #[test]
-fn the_emoji_pickers_search_puts_its_first_match_in_the_composer() {
-    let (mut app, _folder) = preview();
-    let _ = app.update(Message::OpenPicker(Target::Composer, Tab::Emoji));
-    assert!(app.win.picker.is_open());
-    interact(&mut app, |ui| {
-        ui.click(Id::new(FIELD)).expect("the picker's search");
-        ui.typewrite("grinning face");
-    });
-    interact(&mut app, |ui| {
-        ui.click(Id::new(FIELD)).expect("the picker's search");
-        ui.tap_key(keyboard::Key::Named(key::Named::Enter));
-    });
-    assert!(app.win.picker.get().is_none(), "picking closes the picker");
-    assert!(
-        app.composer.draft.text().contains('😀'),
-        "{:?}",
-        app.composer.draft.text()
-    );
+fn the_emoji_pickers_search_inserts_the_first_match_including_regional_indicators() {
+    for (query, glyph) in [("grinning face", '😀'), ("regional_indicator_f", '🇫')] {
+        let (mut app, _folder) = preview();
+        let _ = app.update(Message::OpenPicker(Target::Composer, Tab::Emoji));
+        assert!(app.win.picker.is_open());
+        interact(&mut app, |ui| {
+            ui.click(Id::new(FIELD)).expect("the picker's search");
+            ui.typewrite(query);
+        });
+        interact(&mut app, |ui| {
+            ui.click(Id::new(FIELD)).expect("the picker's search");
+            ui.tap_key(keyboard::Key::Named(key::Named::Enter));
+        });
+        assert!(app.win.picker.get().is_none(), "picking closes the picker");
+        assert!(
+            app.composer.draft.text().contains(glyph),
+            "{query} produced {:?}",
+            app.composer.draft.text()
+        );
+    }
 }
 
 #[test]
@@ -312,6 +332,34 @@ fn typing_with_nothing_focused_goes_to_the_composer() {
     assert_eq!(app.composer.draft.text(), "Hello Y");
     assert_eq!(app.client.state().draft(), "Hello Y");
     assert_eq!(app.composer.draft.caret(), "Hello Y".len());
+}
+
+#[test]
+fn ctrl_v_with_nothing_focused_pastes_in_the_composer() {
+    let (mut app, _folder) = preview();
+    // The tasks don't run here: work for them means the clipboard is read
+    // for the composer, and the composer takes the keys.
+    let paste = |app: &mut crate::app::App| {
+        app.update(Message::Key(
+            keyboard::Key::Character("v".into()),
+            keyboard::Modifiers::CTRL,
+        ))
+        .units()
+    };
+    app.call.popup = Some(crate::call::Popup::Link);
+    assert_eq!(paste(&mut app), 0, "not under a popup, as typing isn't");
+    app.call.popup = None;
+    assert!(paste(&mut app) > 0);
+
+    // Stepping through the messages, it leaves them, as Discord's paste
+    // with a message focused goes to the composer.
+    interact(&mut app, |ui| {
+        ui.click(Id::new(COMPOSER)).expect("the composer");
+        chord(ui, key::Named::ArrowUp, keyboard::Modifiers::ALT);
+    });
+    assert!(app.keyed.is_some());
+    assert!(paste(&mut app) > 0);
+    assert!(app.keyed.is_none());
 }
 
 #[test]
@@ -422,6 +470,7 @@ fn push_to_talks_own_key_types_nothing_in_a_call_and_the_others_do() {
             keyboard::Key::Character(text.into()),
             keyboard::Modifiers::default(),
             key::Physical::Code(code),
+            Some(yapfast_iced_kit::field::Typed::Text(text.into())),
         ));
     };
     // Other keys type while it's held; its own press doesn't.
@@ -583,7 +632,7 @@ fn the_command_list_scrolls_past_its_eight_rows() {
 fn the_timed_out_line_follows_the_twelve_hour_clock() {
     use std::sync::Arc;
     let (mut app, _folder) = with_commands(0);
-    app.layout.prefs.twelve_hour_clock = true;
+    app.layout.prefs.twelve_hour_clock = Some(true);
     let at = chrono::Local::now()
         .date_naive()
         .and_hms_opt(14, 30, 0)
@@ -604,20 +653,23 @@ fn the_timed_out_line_follows_the_twelve_hour_clock() {
     ));
 }
 
-/// With Matrix, the line under the composer says whether the room is
-/// end-to-end encrypted, and why an unencrypted one can't be written in.
+/// With Matrix, the strip over the composer says nothing of encryption
+/// where this account can write, only why an unencrypted Matrix room
+/// can't be written in; and the Matrix device's verification never locks
+/// a Discord channel.
 #[cfg(feature = "matrix")]
 #[test]
-fn a_matrix_rooms_composer_says_whether_it_is_encrypted() {
+fn a_matrix_build_says_only_why_a_room_cant_be_written_in() {
     use std::sync::Arc;
     use yapfast_core::network::Network;
     let (mut app, _folder) = preview();
-    let matrix = |app: &mut crate::app::App, encrypted: bool| {
+    let open = |app: &mut crate::app::App, network: Network, encrypted: bool, trusted: bool| {
         super::change(app, |state| {
-            // Signed in, out of the preview, on a verified device.
+            // Signed in and out of the preview.
             state.preview = false;
             state.account = Some("@me:example.org".into());
-            state.trusted = true;
+            state.discord_online = true;
+            state.trusted = trusted;
             let selected = state.selected.clone();
             let room = state
                 .rooms
@@ -625,23 +677,44 @@ fn a_matrix_rooms_composer_says_whether_it_is_encrypted() {
                 .find(|room| Some(&room.id) == selected.as_ref())
                 .expect("a room open");
             let room = Arc::make_mut(room);
-            room.network = Network::Matrix;
+            room.network = network;
             room.encrypted = encrypted;
+            room.read_only = false;
+            room.locked = false;
         });
     };
-    matrix(&mut app, true);
-    assert!(shows(
+    let locked = "Sending is locked until this device is verified.";
+    let unencrypted = "Unencrypted room. Reading only in this build.";
+    open(&mut app, Network::Matrix, true, true);
+    assert!(!shows(
         &app,
         "End-to-end encrypted. Enter to send, Shift+Enter for a new line."
     ));
-    matrix(&mut app, false);
-    assert!(shows(&app, "Unencrypted room. Reading only in this build."));
+    assert!(!shows(&app, unencrypted));
+    open(&mut app, Network::Matrix, false, true);
+    assert!(shows(&app, unencrypted));
+    open(&mut app, Network::Matrix, true, false);
+    assert!(shows(&app, locked));
+    open(&mut app, Network::Discord, false, false);
+    assert!(
+        !shows(&app, locked),
+        "a Discord channel isn't Matrix's to lock"
+    );
+    assert!(!shows(
+        &app,
+        "Discord · not end-to-end encrypted. Enter to send, Shift+Enter for a new line."
+    ));
 }
 
 #[test]
 fn a_waiting_file_without_a_preview_shows_its_spoiler_cover() {
     use yapfast_core::application::Action;
     let (mut app, folder) = with_commands(0);
+    super::change(&mut app, |state| {
+        if let Some(room) = state.rooms.iter_mut().find(|r| r.id == "discord:10:11") {
+            std::sync::Arc::make_mut(room).can_attach = true;
+        }
+    });
     let notes = folder.path().join("notes.txt");
     std::fs::write(&notes, "plans").expect("a file");
     app.client.dispatch(Action::Stage(vec![notes]));
@@ -655,46 +728,120 @@ fn a_waiting_file_without_a_preview_shows_its_spoiler_cover() {
 }
 
 #[test]
-fn the_typing_lines_words_breathe_while_animations_play_and_hold_still_otherwise() {
-    use iced::{Settings, window};
-    use std::time::{Duration, Instant};
+fn names_too_long_for_the_strip_give_multiple_people_as_discords() {
     let (mut app, _folder) = preview();
+    let typing = |app: &mut crate::app::App, names: Vec<String>| {
+        super::change(app, |state| {
+            let room = state.selected.clone().expect("a room open");
+            state.typing.insert(room, names);
+        });
+    };
+    typing(&mut app, vec!["Sam".into(), "Riley".into()]);
+    assert!(shows(&app, "Riley") && !shows(&app, "Multiple people"));
+    let long = "A name far longer than any strip could ever hold ".repeat(4);
+    typing(&mut app, vec![long.clone(), "Riley".into()]);
+    assert!(shows(&app, "Multiple people") && shows(&app, " are typing..."));
+    assert!(!shows(&app, &long), "the long line is out of sight");
+    // Four or more say "Several people" however long.
+    typing(&mut app, vec![long, "A".into(), "B".into(), "C".into()]);
+    assert!(shows(&app, "Several people") && !shows(&app, "Multiple people"));
+}
+
+#[test]
+fn the_slowmode_note_shows_wherever_the_channel_has_one_as_discords() {
+    let (mut app, _folder) = preview();
+    let slowmode = |app: &mut crate::app::App, slowmode: u32, slowed: bool| {
+        super::change(app, |state| {
+            let selected = state.selected.clone();
+            let room = state
+                .rooms
+                .iter_mut()
+                .find(|room| Some(&room.id) == selected.as_ref())
+                .expect("a room open");
+            let room = std::sync::Arc::make_mut(room);
+            room.slowmode = slowmode;
+            room.slowed = slowed;
+        });
+    };
+    assert!(!shows(&app, "Slowmode is enabled."));
+    slowmode(&mut app, 30, true);
+    assert!(shows(&app, "Slowmode is enabled."));
+    // One who may bypass it is told so.
+    slowmode(&mut app, 30, false);
+    assert!(shows(&app, "Slowmode Immune"));
+    // After a message of one's own, the wait counts down.
+    slowmode(&mut app, 30, true);
     super::change(&mut app, |state| {
         let room = state.selected.clone().expect("a room open");
-        state.typing.insert(room, vec!["Sam".into()]);
+        let until = yapfast_core::clock::now_ms() + 25_500;
+        state.slowmode_until.insert(room, until);
     });
-    assert!(shows(&app, "Sam is typing..."));
-    // How bright the words are drawn `into` their breathing: the sum of
-    // each pixel's brightest channel over them.
-    let brightness = |app: &crate::app::App, into: Duration| -> u64 {
-        let mut ui = Simulator::with_size(Settings::default(), app.shell.frame, app.view());
-        let words = ui
-            .find("Sam is typing...")
-            .expect("the line")
-            .visible_bounds()
-            .expect("in view");
-        ui.simulate([iced::Event::Window(window::Event::RedrawRequested(
-            Instant::now() - into,
-        ))]);
-        let (width, _, rgba) = super::drawn(&mut ui);
-        let scale = 2.0;
-        let rows = (words.y * scale) as usize..((words.y + words.height) * scale) as usize;
-        let columns = (words.x * scale) as usize..((words.x + words.width) * scale) as usize;
-        rows.flat_map(|y| columns.clone().map(move |x| (y * width as usize + x) * 4))
-            .map(|at| u64::from(rgba[at..at + 3].iter().copied().max().unwrap_or(0)))
-            .sum()
+    assert!(shows(&app, "0:25") && !shows(&app, "Slowmode is enabled."));
+}
+
+#[test]
+fn the_typing_line_has_its_own_strip_over_the_composer_and_never_covers_a_message() {
+    use crate::timeline::TIMELINE;
+    let (mut app, _folder) = preview();
+    let typing = |app: &mut crate::app::App, names: &[&str]| {
+        super::change(app, |state| {
+            let room = state.selected.clone().expect("a room open");
+            state
+                .typing
+                .insert(room, names.iter().map(|name| (*name).to_owned()).collect());
+        });
     };
-    // A quarter of a breath in, they're at their brightest; three
-    // quarters in, at half of it.
-    let (full, dim) = (
-        brightness(&app, Duration::from_millis(360)),
-        brightness(&app, Duration::from_millis(1080)),
+    // Where the list and the composer's field are, and the line's words.
+    let places = |app: &crate::app::App, words: &str| {
+        let mut ui = Simulator::with_size(Default::default(), app.shell.frame, app.view());
+        let list = ui.find(Id::new(TIMELINE)).expect("the list").bounds();
+        let field = ui.find(Id::new(COMPOSER)).expect("the composer").bounds();
+        let words = ui.find(words).ok().map(|words| words.bounds());
+        (list, field, words)
+    };
+    typing(&mut app, &[]);
+    let (list, field, _) = places(&app, "nobody");
+    for (names, words) in [
+        (&["Sam"][..], " is typing..."),
+        (&["Sam", "Riley"], " are typing..."),
+        (&["A", "B", "C", "D"], "Several people"),
+    ] {
+        typing(&mut app, names);
+        let (typing_list, typing_field, shown) = places(&app, words);
+        let shown = shown.expect("the line shows");
+        // Nothing moves as the line comes: the strip was there already.
+        assert_eq!((typing_list, typing_field), (list, field), "{names:?}");
+        assert!(
+            shown.y + shown.height <= field.y
+                && shown.y >= list.y + list.height
+                && !list.intersects(&shown),
+            "between the list and the composer: {shown:?} {field:?} {list:?}"
+        );
+    }
+    // Names are pieces of their own, drawn strong; the rest isn't.
+    typing(&mut app, &["A", "B", "C"]);
+    for piece in ["A", ", ", "B", " and ", "C", " are typing..."] {
+        assert!(shows(&app, piece), "{piece:?}");
+    }
+    // Where slowmode holds this account, Discord's note shares the strip.
+    assert!(!shows(&app, "Slowmode is enabled."));
+    super::change(&mut app, |state| {
+        let selected = state.selected.clone();
+        let room = state
+            .rooms
+            .iter_mut()
+            .find(|room| Some(&room.id) == selected.as_ref())
+            .expect("a room open");
+        let room = std::sync::Arc::make_mut(room);
+        room.slowmode = 30;
+        room.slowed = true;
+    });
+    let (_, field, words) = places(&app, " are typing...");
+    let mut ui = Simulator::with_size(Default::default(), app.shell.frame, app.view());
+    let note = ui.find("Slowmode is enabled.").expect("the note").bounds();
+    let words = words.expect("the line");
+    assert!(
+        (note.center_y() - words.center_y()).abs() < 1.0 && note.y + note.height <= field.y,
+        "on the line's strip: {note:?} {words:?}"
     );
-    assert!(dim * 10 < full * 9, "dimmer: {dim} against {full}");
-    app.layout.prefs.animate = crate::layout::Animate::Never;
-    let (full, dim) = (
-        brightness(&app, Duration::from_millis(360)),
-        brightness(&app, Duration::from_millis(1080)),
-    );
-    assert_eq!(dim, full, "held still");
 }

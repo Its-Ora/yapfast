@@ -7,8 +7,8 @@
 
 use crate::widgets::scroll_view;
 use iced::{
-    Color, Element, Length, Point, Task,
-    widget::{column, container, scrollable::Viewport, stack},
+    Alignment, Color, Element, Length, Padding, Point, Task,
+    widget::{Space, column, container, row, stack},
 };
 use yapfast_core::application::{Action, DmScreen, MenuChoice, Navigation};
 
@@ -21,13 +21,17 @@ use crate::{
     widgets::Rows,
 };
 
+pub(crate) mod boosts;
 mod channels;
 mod dms;
 mod rows;
 mod top;
-mod voice;
+pub mod tree;
+mod unreads;
+pub(crate) mod voice;
 
-pub use rows::{Room, SideHeader, SideRow, room_icon, side_header, sidebar};
+pub(crate) use channels::listed_row_face;
+pub use rows::{Room, SideHeader, SideRow, VOICE_SHOWN, room_icon, side_header, sidebar};
 
 /// The sidebar: its header and rows, its viewport, what's dragged in it,
 /// and the filters typed into it and into Browse Channels.
@@ -53,11 +57,34 @@ pub struct Sidebar {
     pub filtered_in: Option<yapfast_core::application::Navigation>,
     /// Browse Channels' search.
     pub browse_filter: String,
+    /// A theme's server tree: its rows, the row the keys are on while it
+    /// has them, whether that row is outlined (once a key moved it), the
+    /// press that gave it the keys, and the place and channel the window
+    /// was last seen in, which it opens the way to as they change.
+    pub tree: Vec<tree::TreeRow>,
+    pub tree_cursor: Option<String>,
+    pub tree_ring: bool,
+    pub tree_press: Option<Point>,
+    pub tree_seen: Option<(Navigation, Option<String>)>,
+    /// The header's server's boosts dialog is open, from its Server Boosts
+    /// row or its dropdown's Server Boost.
+    pub boosts_open: bool,
 }
 
 /// The sidebar beside the rail.
 pub fn view<'a>(sidebar: &'a Sidebar, cx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     View { s: sidebar, cx }.sidebar_view()
+}
+
+/// A theme's server tree, in the sidebar under its header.
+pub fn tree_view<'a>(sidebar: &'a Sidebar, cx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
+    View { s: sidebar, cx }.tree_view()
+}
+
+/// The sidebar's header alone: over a theme's server tree, Slint keeps it
+/// above the tree.
+pub fn header_view<'a>(sidebar: &'a Sidebar, cx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
+    View { s: sidebar, cx }.side_header_view()
 }
 
 /// The sidebar's view: its rows and what's dragged in it, and the view
@@ -82,6 +109,12 @@ impl Sidebar {
             filter: String::new(),
             filtered_in: None,
             browse_filter: String::new(),
+            tree: Vec::new(),
+            tree_cursor: None,
+            tree_ring: false,
+            tree_press: None,
+            tree_seen: None,
+            boosts_open: false,
         }
     }
 }
@@ -143,11 +176,7 @@ impl Sidebar {
             } else {
                 0.0
             }
-            + if head.events.is_some() {
-                EVENTS_ROW
-            } else {
-                0.0
-            }
+            + links(head)
     }
 }
 
@@ -158,17 +187,21 @@ const LEAST: f32 = 180.0;
 const MOST: f32 = 380.0;
 
 /// The sidebar's width: as its edge was dragged, else [`WIDTH`].
-pub fn width(layout: &crate::layout::Layout) -> f32 {
+pub fn width(layout: &crate::layout::Layout, theme: &crate::theme::Theme) -> f32 {
     layout
         .sidebar_width
+        .or(theme.spacing().sidebar_width)
         .map_or(WIDTH, |width| width.clamp(LEAST, MOST))
 }
 
 /// `width` within what the sidebar may take: 180 to 380 px, and no more
 /// than leaves the conversation 420 px.
 fn room(app: &App, width: f32) -> f32 {
-    let beside = app.window.width - crate::conversation::chat_right(app);
-    let most = app.window.width - crate::rail::WIDTH - crate::thread::CHAT_KEPT - beside;
+    let package = app.themes.package_layout(&app.theme.id);
+    let navigation = crate::conversation::right_rail(package, app.themes.chrome(&app.theme.id));
+    let beside = app.window.width - crate::conversation::chat_right(app) - navigation;
+    let most =
+        app.window.width - crate::rail::themed_width(package) - crate::thread::CHAT_KEPT - beside;
     width.clamp(LEAST, most.clamp(LEAST, MOST))
 }
 /// Its header, the line under it included.
@@ -182,13 +215,19 @@ pub const DM_ROW_HEIGHT: f32 = DM_ROW;
 pub const HEADING_HEIGHT: f32 = HEADING;
 /// The Friends and Requests rows, taller than a channel's.
 const NAV_ROW: f32 = 38.0;
+
+/// A link row's height (Friends and Requests `tall`, Browse Channels not),
+/// as it's drawn and measured: Discord's whatever a theme's channels take.
+pub(crate) fn link_height(tall: bool) -> f32 {
+    if tall { NAV_ROW } else { ROW }
+}
 /// A row's corners.
 const ROW_RADIUS: f32 = 6.0;
 const HEADING: f32 = 38.0;
 /// A row's own small button: a voice channel's Open chat, a category's "+".
 const CHAT_BUTTON: f32 = 24.0;
 const PERSON: f32 = 30.0;
-const GAP: f32 = 2.0;
+pub(crate) const GAP: f32 = 2.0;
 /// The space the list leaves after its last row.
 const END: f32 = 12.0;
 /// The list's inset from the sidebar's sides.
@@ -212,8 +251,20 @@ const BOOST_PINK: Color = Color {
     b: 0xfa as f32 / 255.0,
     a: 1.0,
 };
-/// The events row.
-const EVENTS_ROW: f32 = 58.0;
+/// The Events and Server Boosts rows: 8 px over and under them, 38 px
+/// apart as channel rows are, then the line under them.
+const LINKS_PAD: f32 = 8.0;
+const LINKS_GAP: f32 = 6.0;
+
+/// How tall a server's Events and Server Boosts rows are, with the line
+/// under them: none where neither shows.
+fn links(head: &SideHeader) -> f32 {
+    let rows = usize::from(head.events.is_some()) + usize::from(head.boosts_row);
+    if rows == 0 {
+        return 0.0;
+    }
+    2.0 * LINKS_PAD + rows as f32 * (ROW + LINKS_GAP) + 1.0
+}
 /// A busy voice channel's card beside its row: its width, how far from
 /// the row, and the people it names before "and N more".
 const VOICE_CARD_WIDTH: f32 = 232.0;
@@ -226,7 +277,7 @@ const INVITE: f32 = 32.0;
 /// What's done in the sidebar.
 #[derive(Clone, Debug)]
 pub enum Event {
-    Scrolled(Viewport),
+    Scrolled(Scroll),
     /// The pointer came onto a row or left it, by its key.
     Point(String, bool),
     /// The sidebar's edge was dragged this far from where it was pressed,
@@ -243,6 +294,9 @@ pub enum Event {
     /// A category's heading, by what it folds by.
     Toggle(String),
     Filter(String),
+    /// The DM list's "Find or start a conversation" button, shown instead
+    /// of the filter when the setting is on: the quick switcher.
+    FindConversation,
     Friends,
     Requests,
     Browse,
@@ -252,8 +306,11 @@ pub enum Event {
     Invite,
     /// A channel row's Create invite, by its room id.
     InviteTo(String),
-    /// The events row: the server's scheduled events, under it.
+    /// The Events row: the server's scheduled events, under it.
     Events,
+    /// The Server Boosts row, or Server Boost in the header's dropdown:
+    /// its dialog opens, or closes.
+    Boosts(bool),
     /// A right click on a row, by its room id, where the pointer is.
     Menu(String, Point),
     /// Wave, in an empty DM, by its person.
@@ -266,23 +323,43 @@ pub enum Event {
     VoiceChat(bool),
     /// A category's "+": a channel made in it.
     CreateIn(String),
+    /// A server tree's row, by its key: its open and closed mark (or a
+    /// category's line), and the rest of a place's line.
+    TreeToggle(String),
+    TreeActivate(String),
+    /// The "New Unreads" pill at the list's bottom edge (or top): the
+    /// channel it goes to scrolls into view.
+    JumpUnread {
+        below: bool,
+    },
+}
+
+fn scrolled(offset: f32, height: f32) -> Message {
+    Message::Side(Event::Scrolled(Scroll { offset, height }))
 }
 
 /// What's done in the sidebar.
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
     match event {
         Event::Scrolled(viewport) => {
-            app.sidebar.scroll = Scroll::of(viewport);
+            app.sidebar.scroll = viewport;
             return app.ask();
         }
         Event::Resize(by) => {
-            let from = *app.sidebar.drag.get_or_insert(width(&app.layout));
+            let from = *app
+                .sidebar
+                .drag
+                .get_or_insert(width(&app.layout, &app.theme));
             app.layout.sidebar_width = Some(room(app, from + by));
             return Task::none();
         }
         Event::Resized => {
             app.sidebar.drag = None;
-            crate::layout::store(app.client.root(), "sidebar_width", width(&app.layout));
+            crate::layout::store(
+                app.client.root(),
+                "sidebar_width",
+                width(&app.layout, &app.theme),
+            );
             return app.ask();
         }
         Event::ResetWidth => {
@@ -296,24 +373,50 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 app.sidebar.voice_card_off = false;
             }
             crate::app::point(&mut app.pointed.side, id, entered);
+            // Where the pointer came onto the row, for a peek's height.
+            app.peek.placing = entered && app.layout.peek_channels;
             // A DM's nameplate and moving decoration come as it's
-            // pointed at.
-            return app.ask();
+            // pointed at; a peek follows the row.
+            return Task::batch([app.ask(), crate::peek::follow(app)]);
         }
+        // A server tree lists other places' channels too, which go to
+        // their place first.
+        Event::Select(id) if !in_scope(app, &id) => app.client.dispatch(Action::Open(id)),
         Event::Select(id) => app.client.dispatch(Action::SelectRoom(id)),
         Event::Open(id) => app.client.dispatch(Action::Open(id)),
         // The core's `SelectRoom` joins a voice channel's call first, and
         // shows it once in it.
         Event::Voice(id) => {
             app.sidebar.voice_card_off = true;
+            if !in_scope(app, &id) {
+                app.client.dispatch(Action::Open(id.clone()));
+            }
             app.client.dispatch(Action::SelectRoom(id));
         }
+        Event::TreeToggle(key) => return tree::toggle(app, &key),
+        Event::JumpUnread { below } => {
+            let gap = row_gap(app.themes.channel_rows(&app.theme.id));
+            let spots = unreads::spots(&app.sidebar.rows, &app.theme, gap);
+            let viewport = app.sidebar.scroll;
+            let pills = unreads::pills(&spots, viewport, app.sidebar.header.community);
+            return match &pills[usize::from(below)] {
+                Some(pill) => unreads::reveal(&spots, viewport, &pill.target, pill.padding),
+                None => Task::none(),
+            };
+        }
+        Event::TreeActivate(key) => return tree::activate(app, &key),
         Event::Toggle(fold) => {
             app.lists_shown = None;
             if crate::fork::dm_groups::toggle(app, &fold) {
                 return app.sync();
             }
-            let Navigation::Server(server) = app.client.state().navigation.clone() else {
+            let navigation = app.client.state().navigation.clone();
+            let navigation = if navigation == Navigation::Favorites {
+                Navigation::Server("@favorites".into())
+            } else {
+                navigation
+            };
+            let Navigation::Server(server) = navigation else {
                 return Task::none();
             };
             let collapsed = app.layout.collapsed.entry(server.clone()).or_default();
@@ -329,6 +432,9 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             app.lists_shown = None;
             app.sidebar.filter = filter;
         }
+        Event::FindConversation => {
+            return app.switcher_event(crate::switcher::Event::Toggle);
+        }
         Event::Friends => app.client.dispatch(Action::OpenDmScreen(DmScreen::Friends)),
         Event::Requests => app
             .client
@@ -342,7 +448,10 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 app.win.menu = None;
                 return Task::none();
             }
-            let at = Point::new(crate::rail::WIDTH + INSET, HEADER - 4.0);
+            let package = app.themes.package_layout(&app.theme.id);
+            let left = crate::conversation::sidebar_left(package, app.themes.chrome(&app.theme.id))
+                + app.themes.glass_gap(&app.theme.id);
+            let at = Point::new(left + INSET, HEADER - 4.0);
             return crate::place_menus::open_place_menu(app, &server, at, true);
         }
         Event::Invite | Event::InviteTo(_) => {
@@ -365,9 +474,17 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             let Some(server) = app.sidebar.header.server.clone() else {
                 return Task::none();
             };
-            let top = app.sidebar.top_height() - EVENTS_ROW;
-            let at = Point::new(crate::rail::WIDTH + INSET, top + EVENTS_ROW - INSET);
+            // Under the Events row, the first of the rows.
+            let top = app.sidebar.top_height() - links(&app.sidebar.header) + LINKS_PAD + ROW;
+            let package = app.themes.package_layout(&app.theme.id);
+            let left = crate::conversation::sidebar_left(package, app.themes.chrome(&app.theme.id))
+                + app.themes.glass_gap(&app.theme.id);
+            let at = Point::new(left + INSET, top + 4.0);
             return crate::place_menus::open_events_menu(app, &server, at);
+        }
+        Event::Boosts(open) => {
+            app.sidebar.boosts_open = open && app.sidebar.header.server.is_some();
+            return Task::none();
         }
         Event::Menu(id, at) => {
             app.sidebar.voice_card_off = true;
@@ -399,15 +516,100 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
     app.sync()
 }
 
+/// The gap after each row: a theme's, else [`GAP`].
+fn row_gap(rows: Option<&yapfast_core::themes::lists::ChannelRows>) -> f32 {
+    rows.and_then(|rows| rows.gap).unwrap_or(GAP)
+}
+
+/// Whether room `id` is listed where the window is.
+fn in_scope(app: &App, id: &str) -> bool {
+    let state = app.client.state();
+    state
+        .rooms
+        .iter()
+        .find(|room| room.id == id)
+        .is_none_or(|room| state.in_scope(room))
+}
+
 impl<'a> View<'a> {
+    fn server_rule(self, rule: yapfast_core::themes::lists::Rule) -> Element<'a, Message> {
+        use yapfast_core::themes::lists::RuleStyle;
+
+        let colour = crate::themes::argb(rule.colour);
+        let available = (width(self.cx.layout, self.cx.look.theme) - rule.inset * 2.0).max(1.0);
+        let line: Element<'a, Message> = match rule.style {
+            RuleStyle::Solid => controls::bar(colour, Length::Fill, rule.width).into(),
+            RuleStyle::Dashed | RuleStyle::Dotted => {
+                let segment = if rule.style == RuleStyle::Dotted {
+                    rule.width
+                } else {
+                    rule.width * 4.0
+                };
+                let gap = rule.width * 2.0;
+                let count = (available / (segment + gap)).ceil().max(1.0) as usize;
+                let mut pieces = row![].spacing(gap);
+                for _ in 0..count {
+                    pieces = pieces.push(
+                        container(Space::new())
+                            .width(segment)
+                            .height(rule.width)
+                            .style(move |_| {
+                                rounded(
+                                    colour,
+                                    if rule.style == RuleStyle::Dotted {
+                                        rule.width / 2.0
+                                    } else {
+                                        0.0
+                                    },
+                                )
+                            }),
+                    );
+                }
+                container(pieces).width(Length::Fill).clip(true).into()
+            }
+        };
+        container(line)
+            .padding(Padding {
+                left: rule.inset,
+                right: rule.inset,
+                ..Padding::ZERO
+            })
+            .width(Length::Fill)
+            .height(rule.width)
+            .into()
+    }
+
     pub fn sidebar_view(self) -> Element<'a, Message> {
         let theme = self.cx.look.theme;
-        let total: f32 = self.s.rows.iter().map(SideRow::height).sum::<f32>() + END - GAP;
-        let viewport = self.s.scroll;
+        let gap = row_gap(self.cx.themes.channel_rows(&theme.id));
+        let reserve = self
+            .cx
+            .themes
+            .channel_rows(&theme.id)
+            .map_or(0.0, |rows| rows.reserve);
+        let total: f32 = self
+            .s
+            .rows
+            .iter()
+            .map(|row| row.height(theme, gap))
+            .sum::<f32>()
+            + END
+            - gap
+            + reserve;
+        let tree =
+            crate::theme_chrome::tree(self.cx, yapfast_core::themes::chrome::TreeList::Channels);
+        // As in Slint, a theme's art at the list's foot sits at the bottom
+        // of the sidebar while the list is shorter than it.
+        let total = if reserve > 0.0 {
+            total.max(self.s.scroll.height)
+        } else {
+            total
+        };
+        let viewport = self.s.scroll.within(total);
         let mut rows = Rows::new(total);
         let mut top = 0.0;
         for (index, row) in self.s.rows.iter().enumerate() {
-            let height = row.height();
+            let height = row.height(theme, gap);
             let at = top;
             top += height;
             if at + height < viewport.offset - MARGIN
@@ -416,18 +618,67 @@ impl<'a> View<'a> {
                 continue;
             }
             let place = self.s.places.of_row.get(index).copied().flatten();
-            rows.push(key(&row.key()), at, height, self.side_row(row, place));
+            // As Slint, a list's separator lies over a row that follows
+            // another, not under the last of a category.
+            let after_room =
+                index > 0 && matches!(self.s.rows.get(index - 1), Some(SideRow::Room(_)));
+            let shown = self.side_row(row, place, after_room);
+            // A theme's file tree: a channel after `├──`, or `└──` when
+            // the next row isn't one of its category's.
+            let shown = match row {
+                SideRow::Room(room) if tree && !room.thread => {
+                    let ends = !self.s.rows[index + 1..]
+                        .iter()
+                        .find(|next| !matches!(next, SideRow::Room(next) if next.thread))
+                        .is_some_and(|next| matches!(next, SideRow::Room(_)));
+                    crate::theme_chrome::tree_row(self.cx, ends, shown)
+                }
+                _ => shown,
+            };
+            rows.push(key(&row.key()), at, height, shown);
         }
+        if reserve > 0.0
+            && let Some(foot) = self
+                .cx
+                .themes
+                .channel_rows(&theme.id)
+                .and_then(|rows| rows.foot.as_ref())
+            && let Some(art) = crate::theme_art::tile_art(
+                self.cx,
+                yapfast_core::themes::package::art::ArtSurface::Sidebar,
+                foot,
+                width(self.cx.layout, theme),
+                reserve,
+            )
+        {
+            rows.push(key("theme:channel-foot"), total - reserve, reserve, art);
+        }
+        let list_height = Length::Fill;
         let list = scroll_view(rows)
             .id(LIST)
-            .on_scroll(|viewport| Message::Side(Event::Scrolled(viewport)))
-            .height(Length::Fill)
+            .on_vertical_viewport(scrolled)
+            .height(list_height)
             .style(scrollbar(theme));
+        // A server's unread channels out of view: Discord's pills at the
+        // list's edges, over it.
+        let pills = if self.s.header.server.is_some() && !self.s.dragging() {
+            let spots = unreads::spots(&self.s.rows, theme, gap);
+            unreads::pills(&spots, viewport, self.s.header.community)
+        } else {
+            [None, None]
+        };
+        // Always in the stack, pills or none, so the list keeps its place
+        // in the tree and with it its scroll position.
+        let mut layers = stack![list].width(Length::Fill).height(list_height);
+        for pill in pills.iter().flatten() {
+            layers = layers.push(unreads::view(pill, self.cx.look));
+        }
+        let list: Element<'a, Message> = layers.into();
         // What's dragged follows the pointer, faint, over the list;
         // someone dragged from a voice channel, below it.
         let list: Element<'a, Message> = match self.moving_view() {
             Some((ghost, y)) => stack![list, controls::placed(ghost, 40.0, y)].into(),
-            None => list.into(),
+            None => list,
         };
         let list: Element<'a, Message> = match self.arranged_view() {
             Some((ghost, y)) => stack![
@@ -435,14 +686,51 @@ impl<'a> View<'a> {
                 controls::placed(
                     container(ghost).padding([0.0, INSET]),
                     0.0,
-                    y.clamp(0.0, (viewport.height - ROW).max(0.0))
+                    y.clamp(
+                        0.0,
+                        (viewport.height - theme.spacing().channel_row_height.unwrap_or(ROW))
+                            .max(0.0),
+                    )
                 )
             ]
             .into(),
             None => list,
         };
-        let ground = theme.sidebar;
-        let mut top = column![self.side_header_view()];
+        // A sidebar with a theme's art or glass shows it: its own ground is
+        // the surface's, under the art (as Slint's transparent sidebar).
+        let ground = if self.cx.themes.decorates(
+            &theme.id,
+            yapfast_core::themes::package::art::ArtSurface::Sidebar,
+        ) || self
+            .cx
+            .themes
+            .glass(
+                &theme.id,
+                yapfast_core::themes::package::art::ArtSurface::Sidebar,
+            )
+            .is_some()
+        {
+            Color::TRANSPARENT
+        } else {
+            theme.sidebar
+        };
+        let header = self.side_header_view();
+        let header: Element<'a, Message> = match self
+            .cx
+            .themes
+            .channel_rows(&theme.id)
+            .and_then(|rows| rows.server_rule)
+        {
+            Some(rule) => stack![
+                header,
+                container(self.server_rule(rule))
+                    .height(Length::Fill)
+                    .align_y(Alignment::End)
+            ]
+            .into(),
+            None => header,
+        };
+        let mut top = column![header];
         if let Some(boosts) = self
             .s
             .header
@@ -451,19 +739,28 @@ impl<'a> View<'a> {
         {
             top = top.push(self.boost_goal(boosts));
         }
-        if let Some(events) = self
-            .s
-            .header
-            .events
-            .filter(|_| self.s.header.server.is_some())
-        {
-            top = top.push(self.events_row(events));
+        if self.s.header.server.is_some() && links(&self.s.header) > 0.0 {
+            top = top.push(self.guild_links());
         }
+        let corner = corner(self.cx.look.theme);
         container(column![top, list])
-            .width(width(self.cx.layout))
-            .height(Length::Fill)
+            .width(width(self.cx.layout, self.cx.look.theme))
+            .height(list_height)
             .clip(true)
-            .style(move |_| rounded(ground, corners([12.0, 0.0, 0.0, 0.0])))
+            // Its top corner by the theme's radii (square on Zine), as
+            // Slint's `Look.radius`.
+            .style(move |_| rounded(ground, corners([corner, 0.0, 0.0, 0.0])))
             .into()
+    }
+}
+
+/// The sidebar's top-left corner: the theme's radius, or square while the
+/// window is see-through, as no ground lies under the corner then for the
+/// rounding to show against, and the desktop would show through it whole.
+pub fn corner(theme: &crate::theme::Theme) -> f32 {
+    if theme.clear > 0.0 {
+        0.0
+    } else {
+        theme.radius(12.0)
     }
 }

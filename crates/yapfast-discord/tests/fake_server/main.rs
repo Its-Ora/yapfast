@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::time::timeout;
 use yapfast_discord::{
-    api::Span,
+    api::{Api, Span},
     client,
     member_list::{ListedMember, Presence},
     message::{Reply, Shown},
@@ -17,7 +17,8 @@ use yapfast_discord::{
     ready::{Access, Deletes, PRIVATE},
     remote_auth::{self, Step},
     rtp::Codec,
-    service::{Discord, Live, Snapshot, Status},
+    search::Sort,
+    service::{Discord, Live, Searched, Snapshot, Status},
     settings::{self, CustomStatus},
     stream,
     stream_connection::{Frame, Link, SEND_CODEC, Sound, StreamReceiver, StreamSender},
@@ -31,12 +32,16 @@ mod direct_messages;
 mod expressions;
 mod links;
 mod messages;
+mod network;
 mod profiles;
 mod servers;
 mod threads;
 mod voice_channels;
 
-const WAIT: Duration = Duration::from_secs(10);
+#[path = "../support/mod.rs"]
+mod support;
+
+use support::{WAIT, control, live_where, snapshot_where};
 
 /// A call's audio, unheard.
 struct Quiet;
@@ -62,45 +67,6 @@ fn post_control(server: &str, path: &str, body: &str) {
     control(server, "POST", path, body);
 }
 
-/// Asks one of the fake's controls, and returns its answer's body.
-fn control(server: &str, method: &str, path: &str, body: &str) -> String {
-    use std::io::{Read, Write};
-    let address = server.trim_start_matches("http://");
-    let mut connection = std::net::TcpStream::connect(address).unwrap();
-    write!(
-        connection,
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    // Read the body by its length: Bun can leave the connection open after
-    // an async handler's answer until its idle timeout, about 10 seconds.
-    let mut answer = Vec::new();
-    let mut byte = [0_u8];
-    while !answer.ends_with(b"\r\n\r\n") {
-        connection.read_exact(&mut byte).unwrap();
-        answer.push(byte[0]);
-    }
-    let head = String::from_utf8(answer).unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    let length = head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("content-length")
-            .then(|| value.trim().parse::<usize>().unwrap())
-    });
-    let mut body = Vec::new();
-    match length {
-        Some(length) => {
-            body.resize(length, 0);
-            connection.read_exact(&mut body).unwrap();
-        }
-        None => {
-            connection.read_to_end(&mut body).unwrap();
-        }
-    }
-    String::from_utf8(body).unwrap()
-}
-
 /// The presence Alice's session last sent the fake. Against it, Yapfast
 /// holds presence updates back for 300 ms rather than Discord's 20 seconds,
 /// and looks for games every half second rather than 15.
@@ -119,47 +85,12 @@ async fn presence_where(server: &str, check: impl Fn(&serde_json::Value) -> bool
     .expect("timed out waiting for the presence");
 }
 
-/// The first snapshot that passes `check`.
-async fn snapshot_where(discord: &Discord, check: impl Fn(&Snapshot) -> bool) -> Arc<Snapshot> {
-    let mut snapshots = discord.snapshots();
-    timeout(WAIT, async {
-        loop {
-            let snapshot = snapshots.borrow_and_update().clone();
-            if let Status::Offline(reason) = &snapshot.status {
-                panic!("offline: {reason}");
-            }
-            if check(&snapshot) {
-                return snapshot;
-            }
-            snapshots.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("timed out waiting for a snapshot")
-}
-
-/// The next live event that `pick` accepts.
-async fn live_where<T>(
-    live: &mut tokio::sync::broadcast::Receiver<Live>,
-    pick: impl Fn(Live) -> Option<T>,
-) -> T {
-    timeout(WAIT, async {
-        loop {
-            if let Some(found) = pick(live.recv().await.unwrap()) {
-                return found;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for a live event")
-}
-
 #[test]
+#[ignore = "child process of the fake Discord presence test"]
 fn waits_as_detected_game() {
-    if std::env::var_os("YAPFAST_TEST_DETECTED_GAME").is_some() {
-        use std::io::Read;
-        let _ = std::io::stdin().read_exact(&mut [0_u8]);
-    }
+    std::env::var_os("YAPFAST_TEST_DETECTED_GAME").expect("test harness only");
+    use std::io::Read;
+    let _ = std::io::stdin().read_exact(&mut [0_u8]);
 }
 
 /// The fake Discord, started afresh for each test, so no test sees what
@@ -247,15 +178,15 @@ impl Fixture {
     /// Starts the fake for the test `name`, logging to
     /// target/fake-discord-`name`.log, and Alice's session on it.
     async fn start(name: &str) -> Fixture {
-        Self::open(name, false).await
+        Self::open(name, false, 0).await
     }
 
     /// The same, with Rich Presence and game detection on.
     async fn start_with_games(name: &str) -> Fixture {
-        Self::open(name, true).await
+        Self::open(name, true, 0).await
     }
 
-    async fn open(name: &str, games: bool) -> Fixture {
+    async fn open(name: &str, games: bool, members: usize) -> Fixture {
         static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
         let turn = TURN.lock().await;
@@ -264,7 +195,13 @@ impl Fixture {
             std::fs::File::create(root.join(format!("target/fake-discord-{name}.log"))).unwrap();
         let port = PORT.get().copied().unwrap_or(0).to_string();
         let mut process = std::process::Command::new("bun")
-            .args(["testing/fake_discord.ts", "--port", &port])
+            .args([
+                "testing/fake_discord.ts",
+                "--port",
+                &port,
+                "--members",
+                &members.to_string(),
+            ])
             .current_dir(&root)
             .stdout(log.try_clone().unwrap())
             .stderr(std::process::Stdio::piped())
