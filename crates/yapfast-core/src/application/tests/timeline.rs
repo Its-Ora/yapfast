@@ -10,6 +10,7 @@ fn typing_shows_for_the_open_conversation() {
         app.apply(Event::Typing {
             room: room.into(),
             names: names.iter().map(|name| (*name).to_owned()).collect(),
+            avatars: Vec::new(),
         });
         app.state
             .typing_line()
@@ -64,6 +65,7 @@ fn typing_in(app: &mut Application, room: &str, names: &[&str]) {
     app.apply(Event::Typing {
         room: room.into(),
         names: names.iter().map(|name| (*name).to_owned()).collect(),
+        avatars: Vec::new(),
     });
 }
 

@@ -458,6 +458,13 @@ pub fn row_height(
     if message.forwarded {
         content += LINE_HEIGHT;
     }
+    // Fork: the archive's lines: earlier texts, and "deleted".
+    for earlier in &message.earlier_texts {
+        content += (earlier.chars().count() + 8).div_ceil(per_line).max(1) as f32 * 18.0;
+    }
+    if message.logged_deleted {
+        content += 18.0;
+    }
     // Discord's client has no footer under a forward from a DM.
     if message.forward_origin.as_ref().is_some_and(|origin| {
         yapfast_core::discord::parse_room(&origin.room)

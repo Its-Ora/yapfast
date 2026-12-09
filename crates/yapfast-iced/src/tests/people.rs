@@ -226,6 +226,12 @@ fn settings_discord_lists_ignored_accounts_and_stops_ignoring() {
     )));
     assert!(shows(&app, "Ignored accounts"));
     assert!(shows(&app, "12 accounts"));
+    // Fork: the list opens from its button.
+    assert!(!shows(&app, "Ignored 05"));
+    interact(&mut app, |ui| {
+        ui.click("See ignored accounts")
+            .expect("See ignored accounts");
+    });
     assert!(shows(&app, "Ignored 05"));
     assert!(!shows(&app, "Ignored 06"));
     // As Discord's client counts it: the next five, then the two left.

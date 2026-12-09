@@ -219,6 +219,60 @@ pub struct Message {
     /// What a voice message's recording, its first attachment, sounds like.
     #[serde(default)]
     pub voice: Option<VoiceMessage>,
+    /// Fork: what the archive knows of it: deleted, and its earlier texts.
+    #[serde(default)]
+    pub logged: Option<Box<Logged>>,
+}
+
+/// Fork: a message's past, as the archive kept it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Logged {
+    /// Deleted on Discord; the archive brought it back.
+    #[serde(default)]
+    pub deleted: bool,
+    /// The texts it had before its edits, oldest first.
+    #[serde(default)]
+    pub edits: Vec<String>,
+}
+
+impl Logged {
+    fn of(value: &Value) -> Option<Box<Self>> {
+        let log = &value[crate::archive::LOG_KEY];
+        log.is_object().then(|| {
+            Box::new(Logged {
+                deleted: log["deleted"].as_bool().unwrap_or(false),
+                edits: log["edits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        })
+    }
+}
+
+impl Message {
+    /// Fork: marks it deleted, keeping it.
+    pub fn mark_deleted(&mut self) {
+        self.logged.get_or_insert_with(Box::default).deleted = true;
+    }
+
+    /// Fork: takes an edit, keeping the text it had and what was known of
+    /// its past.
+    pub fn keep_past(&mut self, before: &Message) {
+        let mut logged = before.logged.clone().unwrap_or_default();
+        if let Some(now) = &self.logged {
+            logged.deleted |= now.deleted;
+        }
+        if before.content != self.content && !before.content.is_empty() {
+            logged.edits.push(before.content.clone());
+        }
+        if logged.deleted || !logged.edits.is_empty() {
+            self.logged = Some(logged);
+        }
+    }
 }
 
 /// Where a forwarded message came from, from its `message_reference`.
@@ -1055,6 +1109,7 @@ pub fn parse(value: &Value) -> Option<Message> {
         }),
         system,
         edited: value["edited_timestamp"].is_string(),
+        logged: Logged::of(value),
         reply,
         attachments,
         embeds: embeds.embeds,

@@ -216,11 +216,7 @@ pub(crate) fn row_ground(ctx: crate::ctx::Ctx<'_>, index: usize, look: &RowLook)
             REPLY_TARGET
         })
     } else if look.highlighted {
-        Some(if pointed {
-            theme.token_colour("mentioned-hover", MENTIONED_HOVER)
-        } else {
-            theme.token_colour("mentioned", MENTIONED)
-        })
+        Some(if pointed { MENTIONED_HOVER } else { MENTIONED })
     } else if pointed && !crate::theme_effects::message_row_active(ctx) && !bubbled(ctx, message) {
         // Slint lays no band under a bubble's row; the bubble is the
         // message.

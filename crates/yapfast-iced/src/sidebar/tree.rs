@@ -998,7 +998,8 @@ impl<'a> super::View<'a> {
                 Some(CountInk::Text) => theme.text,
                 Some(CountInk::Secondary) => theme.secondary,
                 Some(CountInk::Muted) => theme.muted,
-                Some(CountInk::Danger) | None => theme.danger,
+                // Fork: a ping is blue.
+                Some(CountInk::Danger) | None => crate::fork::PING,
             }
         };
         let words = if !badge.is_empty() {

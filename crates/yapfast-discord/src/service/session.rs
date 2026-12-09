@@ -290,6 +290,8 @@ async fn connected_session(
         tracker.unreads.highest_last_message_id(),
         &tracker.servers,
     );
+    // Fork: the archive learns who this is, and who's in voice.
+    crate::archive::ready(&tracker.me, &ready);
     // READY can contain tens of megabytes of JSON. Only the parsed account
     // state is needed while connected; release the payload before waiting.
     drop(ready);
@@ -338,6 +340,18 @@ async fn connected_session(
     };
     if let Err(error) = session.connect().await {
         session.save_ready_state();
+        return Ended::Failed(error);
+    }
+    // Fork: the pinned servers' messages and typing come all session.
+    if cfg!(not(test))
+        && let Some(pinned) = crate::archive::PINNED.first()
+        && session
+            .tracker
+            .servers
+            .iter()
+            .any(|server| server.id == *pinned)
+        && let Err(error) = session.gateway.subscribe(pinned, None).await
+    {
         return Ended::Failed(error);
     }
     session.run(requests).await
@@ -791,6 +805,8 @@ impl Session<'_> {
     async fn event(&mut self, mut dispatch: Dispatch) -> Result<()> {
         self.place_ephemeral(&mut dispatch);
         let (event, data) = (&dispatch.event, &dispatch.data);
+        // Fork: everything is kept.
+        crate::archive::record(event, data);
         // A server update that no join or stream waits for moves one
         // under way.
         let awaited = match event {

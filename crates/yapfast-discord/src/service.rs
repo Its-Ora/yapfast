@@ -1294,9 +1294,6 @@ impl Discord {
             _ => None,
         };
         let values = self.api.messages(channel, span).await?;
-        // The open channel shows them again once their authors arrive.
-        let (mut messages, _) = self.learn(guild, &values, false);
-        messages.sort_by_key(Message::order);
         let ids = || {
             values
                 .iter()
@@ -1315,9 +1312,21 @@ impl Discord {
             }
             None => (values.len() >= PAGE, false),
         };
+        let oldest = ids().min();
+        // Fork: what was deleted or edited since comes back from the archive.
+        let mut merged = values.clone();
+        crate::archive::merge(
+            channel,
+            &mut merged,
+            matches!(span, Span::Latest) || newest,
+            !full,
+        );
+        // The open channel shows them again once their authors arrive.
+        let (mut messages, _) = self.learn(guild, &merged, false);
+        messages.sort_by_key(Message::order);
         Ok(Page {
             messages,
-            oldest: ids().min(),
+            oldest,
             full,
             newest,
         })
@@ -4619,6 +4628,10 @@ impl Discord {
         };
         if let Some(kept) = cache::picture(url).await.filter(|kept| kept.len() <= limit) {
             tracing::trace!(%url, bytes = kept.len(), "read a Discord picture from cache");
+            return Ok(kept);
+        }
+        // Fork: a file the archive kept, gone from Discord or not.
+        if let Some(kept) = crate::archive::media(url, limit) {
             return Ok(kept);
         }
         tracing::trace!(%url, queued, "fetching a Discord picture from network");

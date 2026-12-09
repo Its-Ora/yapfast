@@ -286,6 +286,8 @@ impl App {
         yapfast_core::silence_audio();
         let (width, height) = (size.0 as f32, size.1 as f32);
         let layout = crate::layout::Layout::open(client.root(), &crate::build().version);
+        // Fork: the logger starts keeping.
+        crate::fork::archive::start(client.root(), &layout);
         let themes = Themes::at_start(client.root(), &layout, size);
         let shown = themes.shown();
         let see = layout.see_through.with_theme(themes.window(&shown.id));

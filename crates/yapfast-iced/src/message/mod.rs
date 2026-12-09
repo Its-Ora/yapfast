@@ -198,7 +198,10 @@ pub fn message_content<'a>(
             .align_y(Alignment::Center),
         );
     }
-    let ink = if message.deleted || message.delivery != chat::Delivery::default() {
+    // Fork: a message deleted on Discord, kept by the archive, is red.
+    let ink = if message.logged_deleted {
+        theme.danger
+    } else if message.deleted || message.delivery != chat::Delivery::default() {
         theme.muted
     } else if message.notice.is_some() {
         theme.secondary
@@ -239,6 +242,26 @@ pub fn message_content<'a>(
                 .size(theme.type_size("small", 10.0))
                 .font(theme.font("small", REGULAR))
                 .color(theme.muted),
+        );
+    }
+    // Fork: what the archive kept of it: its texts before its edits, and
+    // that it was deleted.
+    if !editing {
+        for earlier in &message.earlier_texts {
+            content = content.push(
+                text(format!("Avant : {earlier}"))
+                    .size(theme.type_size("small", 12.0))
+                    .font(theme.font("small", REGULAR))
+                    .color(theme.muted),
+            );
+        }
+    }
+    if message.logged_deleted {
+        content = content.push(
+            text("Message supprimé")
+                .size(theme.type_size("small", 12.0))
+                .font(theme.font("small", REGULAR))
+                .color(theme.danger),
         );
     }
     // Invite cards come before the files and the link previews, as in
@@ -502,9 +525,9 @@ pub fn message_content<'a>(
             let jumped = ctx.lanes.timeline.jump_lit.as_deref() == Some(message.item.as_str());
             let mark = if look.highlighted {
                 Some(if pointed_mark {
-                    theme.token_colour("mentioned-hover", crate::timeline::MENTIONED_HOVER)
+                    crate::timeline::MENTIONED_HOVER
                 } else {
-                    theme.token_colour("mentioned", crate::timeline::MENTIONED)
+                    crate::timeline::MENTIONED
                 })
             } else if jumped {
                 Some(iced::Color {

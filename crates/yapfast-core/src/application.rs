@@ -856,6 +856,8 @@ pub struct AppState {
     pub tag_server: Option<(String, chat::TagServerAnswer)>,
     /// Who else is typing, by room.
     pub typing: HashMap<String, Vec<String>>,
+    /// Fork: the avatars of who else is typing, by room.
+    pub typing_avatars: HashMap<String, Vec<String>>,
     /// The DMs and group DMs someone else is typing in, whose rows in the
     /// DM list show typing dots in place of the status dot, as Discord's.
     /// Kept as each typing change comes, so a row looks itself up once. A
@@ -5284,7 +5286,17 @@ impl Application {
             // Do Not Disturb holds back message notifications, as in Discord.
             Event::Notify(_) if self.state.do_not_disturb() => {}
             Event::Notify(notification) => return vec![Effect::Notify(self.alert(notification))],
-            Event::Typing { room, names } => {
+            Event::Typing {
+                room,
+                names,
+                avatars,
+            } => {
+                // Fork: the typers' avatars, for the channel list.
+                if avatars.is_empty() {
+                    self.state.typing_avatars.remove(&room);
+                } else {
+                    self.state.typing_avatars.insert(room.clone(), avatars);
+                }
                 // A Discord DM's id names it; a Matrix room says it's one,
                 // and counts only while it's open: Matrix says who types
                 // only there, so a late word for a room closed since would

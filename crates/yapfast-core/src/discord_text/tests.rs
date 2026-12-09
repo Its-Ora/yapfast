@@ -129,8 +129,15 @@ fn live_events_echoes_and_failed_sends() {
         channel: "11".into(),
         id: "3".into()
     }));
+    // Fork: a deleted message stays, marked deleted.
     let order: Vec<_> = open.shown.messages.keys().copied().collect();
-    assert_eq!(order, [5, 7]);
+    assert_eq!(order, [3, 5, 7]);
+    assert!(
+        open.shown.messages[&3]
+            .logged
+            .as_ref()
+            .is_some_and(|logged| logged.deleted)
+    );
 
     // A send that failed can be cancelled; one that arrives replaces its echo.
     for nonce in ["100", "101"] {
@@ -753,7 +760,14 @@ fn a_page_asked_for_before_a_delete_doesnt_bring_the_message_back() {
     });
     open.deleted("3");
     open.loaded(Load::Latest, shown(page(1..=4)));
-    assert!(open.shown.messages.keys().eq(&[1, 4]));
+    // Fork: someone else's deletion stays, marked; this account's goes.
+    assert!(open.shown.messages.keys().eq(&[1, 2, 4]));
+    assert!(
+        open.shown.messages[&2]
+            .logged
+            .as_ref()
+            .is_some_and(|logged| logged.deleted)
+    );
 }
 
 #[test]
@@ -2546,18 +2560,18 @@ fn typing_expires_at_the_earliest_current_deadline_across_rooms() {
     let first = Instant::now() + TYPING;
     let later = first + TYPING;
 
-    channels.started_typing("one", "alice", "Alice", first, &events);
+    channels.started_typing("one", "alice", "Alice", String::new(), first, &events);
     assert_eq!(channels.typing_deadline, Some(first));
 
-    channels.started_typing("one", "alice", "Alice", later, &events);
-    channels.started_typing("two", "bob", "Bob", first, &events);
+    channels.started_typing("one", "alice", "Alice", String::new(), later, &events);
+    channels.started_typing("two", "bob", "Bob", String::new(), first, &events);
     assert_eq!(channels.typing_deadline, Some(first));
     while received.try_recv().is_ok() {}
 
     channels.expire_typing(first, &events);
     assert!(matches!(
         received.try_recv(),
-        Ok(Event::Typing { room, names }) if room == "two" && names.is_empty()
+        Ok(Event::Typing { room, names, .. }) if room == "two" && names.is_empty()
     ));
     assert!(received.try_recv().is_err());
     assert_eq!(channels.typing_deadline, Some(later));
@@ -2565,7 +2579,7 @@ fn typing_expires_at_the_earliest_current_deadline_across_rooms() {
     channels.expire_typing(later, &events);
     assert!(matches!(
         received.try_recv(),
-        Ok(Event::Typing { room, names }) if room == "one" && names.is_empty()
+        Ok(Event::Typing { room, names, .. }) if room == "one" && names.is_empty()
     ));
     assert_eq!(channels.typing_deadline, None);
 }

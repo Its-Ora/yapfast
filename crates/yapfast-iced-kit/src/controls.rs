@@ -1355,11 +1355,12 @@ pub fn count_pill<'a, M: Clone + 'a>(
     look: Count,
     ring: Option<Color>,
 ) -> Element<'a, M> {
-    let danger = theme.danger;
+    // Fork (Its-Ora): a ping is blue, not red.
+    let danger = Color::from_rgb8(0x3e, 0x8b, 0xff);
     let number = text(count.to_owned())
         .size(look.size)
         .font(theme.font("small", BOLD))
-        .color(theme.on_danger)
+        .color(Color::WHITE)
         .wrapping(text::Wrapping::None);
     let pill = container(number)
         .padding([0.0, look.pad])

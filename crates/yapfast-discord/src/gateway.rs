@@ -503,9 +503,18 @@ impl Gateway {
         if let Some((channel, ranges)) = list {
             subscription["channels"] = json!({channel: ranges});
         }
+        // Fork: the pinned servers stay subscribed, each time.
+        let mut subscriptions = json!({});
+        for pinned in crate::archive::PINNED {
+            if *pinned != guild_id {
+                subscriptions[*pinned] =
+                    json!({"typing": true, "activities": true, "threads": true});
+            }
+        }
+        subscriptions[guild_id] = subscription;
         self.send(
             GUILD_SUBSCRIPTIONS_BULK,
-            json!({"subscriptions": {guild_id: subscription}}),
+            json!({"subscriptions": subscriptions}),
         )
         .await
     }

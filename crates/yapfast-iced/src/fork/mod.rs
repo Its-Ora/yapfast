@@ -5,13 +5,31 @@
 //! - [`dm_groups`]: the DM list's named, coloured groups.
 //! - [`spotify`]: the Spotify player over the account panel.
 //! - [`translate`]: the translator by AI.
+//! - [`archive`]: the logger's settings.
+//! - [`activity`]: who types or wrote last, at a channel's row.
 
+pub mod activity;
+pub mod archive;
 pub mod dm_groups;
 pub mod hidden;
 pub mod spotify;
 pub mod translate;
 
 use iced::Task;
+
+/// Fork: a ping's blue, on the badges and the mentioned message's tint.
+pub const PING_BLUE: u32 = 0xFF_3E_8B_FF;
+/// [`PING_BLUE`] as a colour.
+pub const PING: iced::Color = iced::Color::from_rgb8(0x3e, 0x8b, 0xff);
+
+/// The blue badge's look, for a theme's badge painter.
+pub fn ping_badge() -> yapfast_core::themes::lists::MentionBadge {
+    yapfast_core::themes::lists::MentionBadge {
+        ground: Some(PING_BLUE),
+        ink: Some(0xFF_FF_FF_FF),
+        ..Default::default()
+    }
+}
 
 use crate::app::{App, Message};
 
@@ -39,6 +57,8 @@ pub enum Event {
     Spotify(yapfast_core::chat::SpotifyControl),
     /// The translator's button, settings and answers.
     Translate(translate::Event),
+    /// The logger's settings.
+    Archive(archive::Event),
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -66,6 +86,7 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
         }
         Event::Spotify(control) => spotify::control(app, control),
         Event::Translate(event) => translate::update(app, event),
+        Event::Archive(event) => archive::update(app, event),
     }
 }
 

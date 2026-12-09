@@ -94,9 +94,10 @@ const PRESENT_BAR: f32 = 50.0;
 /// Discord's dark theme: its gold (#ea9800) at 8.6% over the chat, 11%
 /// under the pointer, with a 2 px edge of the full gold. Fixed colours:
 /// Discord's gold doesn't follow the palette.
-pub(crate) const MENTIONED: Color = Color::from_rgba8(0xea, 0x98, 0x00, 0x16 as f32 / 255.0);
-pub(crate) const MENTIONED_HOVER: Color = Color::from_rgba8(0xea, 0x98, 0x00, 0x1c as f32 / 255.0);
-const MENTION_GOLD: Color = Color::from_rgb8(0xea, 0x98, 0x00);
+/// Fork: blue rather than gold.
+pub(crate) const MENTIONED: Color = Color::from_rgba8(0x3e, 0x8b, 0xff, 0x26 as f32 / 255.0);
+pub(crate) const MENTIONED_HOVER: Color = Color::from_rgba8(0x3e, 0x8b, 0xff, 0x30 as f32 / 255.0);
+const MENTION_GOLD: Color = Color::from_rgb8(0x3e, 0x8b, 0xff);
 const MENTION_EDGE: f32 = 2.0;
 /// The message a reply being written answers: blurple at 17% (21% under the
 /// pointer) with a blurple edge, in place of the gold tint.

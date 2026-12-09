@@ -4,6 +4,8 @@
 pub mod activity;
 pub mod activity_feed;
 pub mod api;
+/// Fork: everything Discord sends, kept on disk.
+pub mod archive;
 pub mod cache;
 mod call_connection;
 pub mod call_stats;

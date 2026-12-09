@@ -854,12 +854,24 @@ pub fn add_friend_view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Messa
 fn friends_shown<'a>(ctx: crate::ctx::Ctx<'a>) -> Vec<&'a Friend> {
     let query = ctx.friends.filter.trim().to_lowercase();
     let all = ctx.friends.tab == Tab::All;
-    ctx.state
+    let mut shown: Vec<&Friend> = ctx
+        .state
         .friends
         .iter()
         .filter(|friend| all || around(friend))
         .filter(|friend| query.is_empty() || friend.name.to_lowercase().contains(&query))
-        .collect()
+        .collect();
+    // Fork: those in voice with this account now first, then those it was
+    // in voice with longest over the last week.
+    yapfast_core::yapfast_discord::archive::recent(|recent| {
+        shown.sort_by_key(|friend| {
+            (
+                !recent.mates.contains(&friend.id),
+                std::cmp::Reverse(recent.voice_week.get(&friend.id).copied().unwrap_or(0)),
+            )
+        });
+    });
+    shown
 }
 
 /// The blocked accounts whose display name or username holds the search's text.

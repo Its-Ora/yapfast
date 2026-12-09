@@ -23,9 +23,11 @@ fn themed_count_pill<'a>(
     count: &str,
     badge: yapfast_core::themes::lists::MentionBadge,
 ) -> Element<'a, Message> {
-    if badge.ground.is_none() && badge.ink.is_none() && badge.radius.is_none() {
-        return count_pill(theme, count, ROW_COUNT, None);
-    }
+    // Fork: a ping is blue, whatever the theme.
+    let badge = yapfast_core::themes::lists::MentionBadge {
+        radius: badge.radius,
+        ..crate::fork::ping_badge()
+    };
     let ground = badge
         .ground
         .map(crate::themes::argb)
@@ -427,16 +429,8 @@ impl<'a> super::View<'a> {
         let inset = match row {
             // Unread activity is marked at the sidebar's edge, as on the
             // rail, a thread's too.
-            SideRow::Room(room)
-                if room.unread
-                    && !room.selected
-                    && self
-                        .cx
-                        .themes
-                        .channel_rows(&theme.id)
-                        .and_then(|rows| rows.meta.unread)
-                        .is_none() =>
-            {
+            // Fork: whatever the theme marks.
+            SideRow::Room(room) if room.unread && !room.selected => {
                 let ink = theme.text;
                 let mark = container(Space::new())
                     .width(4)
@@ -1105,12 +1099,14 @@ impl<'a> super::View<'a> {
         let row_role = list
             .and_then(|rows| rows.font)
             .map_or("body", yapfast_core::themes::lists::FontRole::name);
+        // Fork: an unread channel's name is bold, whatever the theme.
+        let unread_bold = room.unread && !room.selected && !room.direct;
         let row_font = crate::themes::list_font(
             theme,
             list.and_then(|rows| rows.font),
             "body",
-            list.and_then(|rows| rows.weight),
-            MEDIUM,
+            list.and_then(|rows| rows.weight).filter(|_| !unread_bold),
+            if unread_bold { BOLD } else { MEDIUM },
         );
         let selected_shadow = if room.selected {
             crate::themes::offset_shadow(
@@ -1149,6 +1145,17 @@ impl<'a> super::View<'a> {
         // Set after the bar: a filling child would widen the column.
         let name = name.width(if hug { Length::Shrink } else { Length::Fill });
         face = face.push(name);
+        // Fork: who types there, else who wrote or left last.
+        if !room.thread
+            && let Some(hint) = crate::fork::activity::channel_hint(
+                self.cx,
+                &room.id,
+                room.voice,
+                !room.people.is_empty(),
+            )
+        {
+            face = face.push(hint);
+        }
         // Discord's limit pill: who is in a capped channel against its
         // limit, both zero-padded. A mention badge takes its place, and it
         // takes the call's clock's.
@@ -1347,6 +1354,12 @@ impl<'a> super::View<'a> {
             })
             .map(crate::themes::argb)
             .unwrap_or(stock);
+        // Fork: an unread channel is white, whatever the theme.
+        let ink = if room.unread && !room.selected && !room.direct {
+            theme.channel_white
+        } else {
+            ink
+        };
         let opacity = if room.muted && !room.selected && !pointed {
             0.5
         } else {

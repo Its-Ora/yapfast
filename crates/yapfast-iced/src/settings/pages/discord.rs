@@ -84,7 +84,11 @@ impl<'a> Page<'a> {
                 AccountEvent::Unblock,
                 AccountEvent::MoreBlocked,
                 // Fork: the blocked stay folded until asked for.
-                Some(settings.blocked_open),
+                Some((
+                    settings.blocked_open,
+                    AccountEvent::ToggleBlocked,
+                    "blocked",
+                )),
             ));
         }
         if !state.discord_ignored_list.is_empty() {
@@ -96,7 +100,12 @@ impl<'a> Page<'a> {
                 "Unignore",
                 AccountEvent::Unignore,
                 AccountEvent::MoreIgnored,
-                None,
+                // Fork: so do the ignored.
+                Some((
+                    settings.ignored_open,
+                    AccountEvent::ToggleIgnored,
+                    "ignored",
+                )),
             ));
         }
         form::sections(parts)
@@ -115,9 +124,11 @@ impl<'a> Page<'a> {
         button_label: &'static str,
         on_action: fn(String) -> AccountEvent,
         on_more: AccountEvent,
-        // Fork: whether the list is open, when it folds behind a button.
-        open: Option<bool>,
+        // Fork: whether the list is open, when it folds behind a button,
+        // what the button sends, and what the list holds.
+        fold: Option<(bool, AccountEvent, &'static str)>,
     ) -> Element<'a, Message> {
+        let open = fold.as_ref().map(|(open, _, _)| *open);
         let shown = if open == Some(false) { 0 } else { shown };
         let theme = self.cx.look.theme;
         let raised = theme.raised;
@@ -149,17 +160,17 @@ impl<'a> Page<'a> {
             ..iced::Padding::ZERO
         })
         .align_y(Alignment::Center);
-        if let Some(open) = open {
+        if let Some((open, toggle, which)) = fold {
             head = head.push(
                 action(
                     theme,
                     if open {
-                        "Hide blocked accounts"
+                        format!("Hide {which} accounts")
                     } else {
-                        "See blocked accounts"
+                        format!("See {which} accounts")
                     },
                     Kind::Plain,
-                    Some(account_message(AccountEvent::ToggleBlocked)),
+                    Some(account_message(toggle)),
                 )
                 .small(),
             );

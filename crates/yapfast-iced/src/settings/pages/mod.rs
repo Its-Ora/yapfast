@@ -157,6 +157,8 @@ pub enum AccountEvent {
     MoreBlocked,
     /// Fork: the list of those blocked opens, or folds.
     ToggleBlocked,
+    /// Fork: the list of those ignored opens, or folds.
+    ToggleIgnored,
     Unignore(String),
     MoreIgnored,
     Open(&'static str),

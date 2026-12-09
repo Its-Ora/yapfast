@@ -150,6 +150,8 @@ pub enum Section {
     About,
     /// Fork: the translator's keys.
     Translator,
+    /// Fork: the archive's folder and cap.
+    Logger,
 }
 
 impl Section {
@@ -182,6 +184,7 @@ impl Section {
             Section::Keybinds => "Keybinds",
             Section::About => "About",
             Section::Translator => "Translator",
+            Section::Logger => "Logger",
         }
     }
 
@@ -205,6 +208,7 @@ impl Section {
             Section::Keybinds => Icon::Keyboard,
             Section::About => Icon::Help,
             Section::Translator => Icon::Languages,
+            Section::Logger => Icon::History,
         }
     }
 }
@@ -234,6 +238,7 @@ const GROUPS: [(&str, &[Section]); 4] = [
             Section::Accessibility,
             Section::LanguageTime,
             Section::Translator,
+            Section::Logger,
         ],
     ),
     (
@@ -316,6 +321,8 @@ pub struct Settings {
     pub blocked_shown: usize,
     /// Fork: the Discord page lists those blocked only once asked to.
     pub blocked_open: bool,
+    /// Fork: and those ignored.
+    pub ignored_open: bool,
     pub ignored_shown: usize,
     /// The "Change your username" dialog over My account, while open.
     pub username_draft: Option<pages::UsernameDraft>,
@@ -1151,6 +1158,7 @@ impl<'a> Page<'a> {
             Section::ConnectedApps => self.connected_apps_page(),
             Section::Keybinds => self.keybinds_page(),
             Section::About => self.about_page(),
+            Section::Logger => crate::fork::archive::settings_page(self.cx),
             Section::Translator => {
                 crate::fork::translate::settings_page(self.cx.look, &self.cx.fork.translate)
             }

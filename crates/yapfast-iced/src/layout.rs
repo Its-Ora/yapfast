@@ -86,6 +86,10 @@ pub struct Layout {
     pub hidden_rail: BTreeSet<String>,
     /// Fork: the DM list's groups.
     pub dm_groups: Vec<crate::fork::dm_groups::DmGroup>,
+    /// Fork: where the archive keeps everything, and the most it may
+    /// take, in GB.
+    pub archive_dir: Option<std::path::PathBuf>,
+    pub archive_cap_gb: Option<u64>,
     /// The one folder open in a theme's server tree that opens one at a
     /// time (`expand: "one"`), kept apart so the rail's stay as they were.
     pub tree_folder: Option<String>,

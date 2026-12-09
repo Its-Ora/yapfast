@@ -427,6 +427,7 @@ impl App {
         tasks.push(crate::call::call_sync(self));
         // Fork: what Spotify plays, for its player.
         crate::fork::spotify::sync(self);
+        crate::fork::activity::sync(self);
         // Fork: the shown channel's next batch to translate.
         tasks.push(crate::fork::translate::pump(self));
         {

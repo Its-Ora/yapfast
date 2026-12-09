@@ -25,7 +25,7 @@ use yapfast_core::{
 
 use crate::{
     app::{App, Message, key},
-    controls::{self, RAIL_COUNT, bar, count_badge, count_pill},
+    controls::{self, RAIL_COUNT, bar, count_badge},
     elide::elide,
     fonts::{BOLD, MEDIUM},
     pictures::{GroupIcon, Icon, initials, room_group_icon},
@@ -2909,16 +2909,15 @@ impl<'a> View<'a> {
         }
         if !marks.badge.is_empty() {
             // Its right and bottom edges 4 px past the tile's.
-            let badge = match tiles {
-                Some(tiles)
-                    if tiles.badge.ground.is_some()
-                        || tiles.badge.ink.is_some()
-                        || tiles.badge.radius.is_some() =>
-                {
-                    self.mention_badge(marks.badge, tiles.badge)
-                }
-                _ => count_pill(theme, marks.badge, RAIL_COUNT, Some(theme.rail)),
-            };
+            // Fork: a ping is blue, whatever the theme.
+            let shape = tiles.and_then(|tiles| tiles.badge.radius);
+            let badge = self.mention_badge(
+                marks.badge,
+                yapfast_core::themes::lists::MentionBadge {
+                    radius: shape,
+                    ..crate::fork::ping_badge()
+                },
+            );
             layers = layers.push(
                 container(crate::theme_effects::slot(
                     crate::widgets::motion::pop(

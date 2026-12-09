@@ -52,6 +52,8 @@ pub struct Channels {
     pub(super) previews: SharedPreviews,
     /// Who is typing in each channel, by user id, with their name and until when.
     pub(super) typing: HashMap<String, HashMap<String, (String, Instant)>>,
+    /// Fork: the typers' avatars, by room and user.
+    pub(super) typing_avatars: HashMap<String, HashMap<String, String>>,
     /// Earliest scheduled check. An extension can leave it earlier than the
     /// next expiry, so a wake checks current deadlines before publishing.
     pub(super) typing_deadline: Option<Instant>,
@@ -64,12 +66,33 @@ pub struct Channels {
 /// How long a member search waits for more typing before it goes to Discord.
 pub(super) const SEARCH_PAUSE: Duration = Duration::from_millis(300);
 
-fn publish_typing(room: &str, mut names: Vec<String>, events: &UnboundedSender<Event>) {
-    names.sort();
+fn publish_typing(room: &str, mut typers: Vec<(String, String)>, events: &UnboundedSender<Event>) {
+    typers.sort();
+    let (names, avatars) = typers.into_iter().unzip();
     let _ = events.send(Event::Typing {
         room: room.to_owned(),
         names,
+        avatars,
     });
+}
+
+/// Who types in `room`: their names, and (fork) their avatars.
+fn typers(
+    room: &str,
+    typing: &HashMap<String, (String, Instant)>,
+    avatars: &HashMap<String, HashMap<String, String>>,
+) -> Vec<(String, String)> {
+    typing
+        .iter()
+        .map(|(user, (name, _))| {
+            let avatar = avatars
+                .get(room)
+                .and_then(|avatars| avatars.get(user))
+                .cloned()
+                .unwrap_or_default();
+            (name.clone(), avatar)
+        })
+        .collect()
 }
 
 impl Channels {
@@ -78,6 +101,7 @@ impl Channels {
         room: &str,
         user: &str,
         name: &str,
+        avatar: String,
         until: Instant,
         events: &UnboundedSender<Event>,
     ) {
@@ -85,6 +109,10 @@ impl Channels {
             .entry(room.to_owned())
             .or_default()
             .insert(user.to_owned(), (name.to_owned(), until));
+        self.typing_avatars
+            .entry(room.to_owned())
+            .or_default()
+            .insert(user.to_owned(), avatar);
         self.typing_deadline = Some(self.typing_deadline.map_or(until, |next| next.min(until)));
         self.typing_changed(room, events);
     }
@@ -95,9 +123,10 @@ impl Channels {
         let mut names = Vec::new();
         if let Some(typing) = self.typing.get_mut(room) {
             typing.retain(|_, (_, until)| *until > now);
-            names = typing.values().map(|(name, _)| name.clone()).collect();
+            names = typers(room, typing, &self.typing_avatars);
             if typing.is_empty() {
                 self.typing.remove(room);
+                self.typing_avatars.remove(room);
             }
         }
         if self.typing.is_empty() {
@@ -111,14 +140,13 @@ impl Channels {
             let previous = typing.len();
             typing.retain(|_, (_, until)| *until > now);
             if typing.len() != previous {
-                publish_typing(
-                    room,
-                    typing.values().map(|(name, _)| name.clone()).collect(),
-                    events,
-                );
+                publish_typing(room, typers(room, typing, &self.typing_avatars), events);
             }
             !typing.is_empty()
         });
+        let typing = &self.typing;
+        self.typing_avatars
+            .retain(|room, _| typing.contains_key(room));
         self.typing_deadline = self
             .typing
             .values()

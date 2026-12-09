@@ -2325,6 +2325,10 @@ pub struct ChatMessage {
     pub own: bool,
     pub edited: bool,
     pub deleted: bool,
+    /// Fork: deleted on Discord, and shown from the archive, in red.
+    pub logged_deleted: bool,
+    /// Fork: the texts it had before its edits, oldest first.
+    pub earlier_texts: Vec<String>,
     /// From someone this account blocked: it shows collapsed until asked for.
     pub blocked: bool,
     /// From someone this account ignored: it shows collapsed until revealed.
@@ -5652,10 +5656,12 @@ pub enum Event {
         query: String,
         members: Vec<ChatMember>,
     },
-    /// Who else is typing in a room now, by name.
+    /// Who else is typing in a room now, by name, and (fork) their
+    /// avatars' addresses, in the same order.
     Typing {
         room: String,
         names: Vec<String>,
+        avatars: Vec<String>,
     },
     /// A picture [`DiscordCommand::Pictures`] asked for, decoded.
     Picture {

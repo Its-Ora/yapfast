@@ -651,9 +651,17 @@ impl OpenChannel {
         true
     }
 
-    fn insert(&mut self, message: Message) {
+    fn insert(&mut self, mut message: Message) {
         if self.deleted.contains(&message.order()) {
             return;
+        }
+        // Fork: a page asked for before a deletion or an edit doesn't undo
+        // what the archive knows of it.
+        if let Some(known) = self.shown.messages.get(&message.order())
+            && known.logged.is_some()
+            && message.logged.is_none()
+        {
+            message.logged.clone_from(&known.logged);
         }
         self.dirty = true;
         if let Some(nonce) = &message.nonce {
@@ -687,11 +695,8 @@ impl OpenChannel {
 
     /// Applies a gateway event; returns whether the shown messages changed.
     pub fn live(&mut self, event: &Live) -> bool {
-        if let Live::Deleted { channel, id } = event
-            && *channel == self.channel
-        {
-            self.deleted.insert(id.parse().unwrap_or_default());
-        }
+        // Fork: a message deleted on Discord stays, marked (see `change`),
+        // rather than being kept from coming back.
         // The newest kept behind a window follow it as a closed channel's do.
         if self.latest.is_some() {
             if let Live::Created(message) = event
@@ -1995,7 +2000,14 @@ impl OpenChannel {
             timestamp,
             own,
             edited: message.edited,
-            deleted: false,
+            // Fork: deleted on Discord, kept by the archive.
+            deleted: message.logged.as_ref().is_some_and(|logged| logged.deleted),
+            logged_deleted: message.logged.as_ref().is_some_and(|logged| logged.deleted),
+            earlier_texts: message
+                .logged
+                .as_ref()
+                .map(|logged| logged.edits.clone())
+                .unwrap_or_default(),
             blocked: snapshot.blocked.contains(&message.author_id),
             ignored: snapshot.ignored.contains(&message.author_id),
             mentions_me: message.highlights_me(me, marks),
@@ -2239,12 +2251,15 @@ fn change(messages: &mut BTreeMap<u64, Message>, channel: &str, event: &Live) ->
                 Some(poll) if !poll.counted => known.poll.take(),
                 poll => poll.clone(),
             };
+            let before = std::mem::take(known);
             *known = Message {
                 reactions,
                 poll,
                 reply,
                 ..message.clone()
             };
+            // Fork: the text it had is kept.
+            known.keep_past(&before);
             Some(message.order())
         }
         Live::Vote {
@@ -2262,8 +2277,10 @@ fn change(messages: &mut BTreeMap<u64, Message>, channel: &str, event: &Live) ->
             channel: id,
             id: message,
         } if id == channel => {
+            // Fork: kept, marked deleted.
             let order = message.parse().unwrap_or_default();
-            messages.remove(&order).map(|_| order)
+            messages.get_mut(&order)?.mark_deleted();
+            Some(order)
         }
         Live::Reaction {
             channel: id,

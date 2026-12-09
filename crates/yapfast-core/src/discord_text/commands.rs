@@ -819,7 +819,9 @@ pub fn live(
             guild.as_deref().unwrap_or(yapfast_discord::ready::PRIVATE),
             channel,
         );
-        channels.started_typing(&room, user, name, Instant::now() + TYPING, events);
+        // Fork: with their avatar, for the channel list.
+        let avatar = discord.avatar(guild.as_deref(), user);
+        channels.started_typing(&room, user, name, avatar, Instant::now() + TYPING, events);
         return;
     }
     // A message ends its author's typing.
