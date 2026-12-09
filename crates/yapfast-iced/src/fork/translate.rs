@@ -268,8 +268,8 @@ pub struct Outcome {
     by: Option<&'static str>,
     /// Keys to rest, and for how long.
     rest: Vec<((usize, usize), Duration)>,
-    /// Why the last service tried failed.
-    error: Option<String>,
+    /// Why each service tried failed, in order.
+    errors: Vec<String>,
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -345,12 +345,11 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 }
                 None => {
                     translate.stalled_until = Some(now + STALL);
-                    translate.status = Some(
-                        outcome
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "No service answered".into()),
-                    );
+                    translate.status = Some(if outcome.errors.is_empty() {
+                        "No service answered".into()
+                    } else {
+                        outcome.errors.join("\n")
+                    });
                 }
             }
             return pump(app);
@@ -512,7 +511,7 @@ async fn run(tries: Vec<Try>, lang: Lang, wanted: Vec<Wanted>, texts: Vec<String
     let client = match client() {
         Ok(client) => client,
         Err(error) => {
-            outcome.error = Some(error);
+            outcome.errors.push(error);
             return outcome;
         }
     };
@@ -525,9 +524,17 @@ async fn run(tries: Vec<Try>, lang: Lang, wanted: Vec<Wanted>, texts: Vec<String
                 return outcome;
             }
             Err(failed) => {
-                tracing::warn!(service = attempt.name, why = %failed.why, "translator: a service failed");
+                // Only the gist: what the service said stays on screen.
+                let gist = failed.why.split(':').next().unwrap_or_default();
+                tracing::warn!(
+                    service = attempt.name,
+                    why = gist,
+                    "translator: a service failed"
+                );
                 outcome.rest.push((attempt.at, failed.rest));
-                outcome.error = Some(format!("{}: {}", attempt.name, failed.why));
+                outcome
+                    .errors
+                    .push(format!("{}: {}", attempt.name, failed.why));
             }
         }
     }
@@ -546,7 +553,7 @@ fn client() -> Result<reqwest::Client, String> {
                 .user_agent(concat!("Yapfast/", env!("CARGO_PKG_VERSION")))
                 .https_only(true)
                 .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(150))
                 .build()
                 .map_err(|error| error.to_string())
         })
@@ -596,16 +603,7 @@ async fn ask(
         .body(serde_json::to_vec(&body).unwrap_or_default())
         .send()
         .await
-        .map_err(|error| {
-            failed(
-                30,
-                if error.is_timeout() {
-                    "timed out".into()
-                } else {
-                    "couldn't connect".into()
-                },
-            )
-        })?;
+        .map_err(|error| failed(30, request_error(&error)))?;
     let status = response.status();
     if !status.is_success() {
         let retry_after = response
@@ -613,29 +611,62 @@ async fn ask(
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok());
+        // What the service says went wrong, briefly.
+        let said = response
+            .bytes()
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|answer| {
+                let error = &answer["error"];
+                error["message"]
+                    .as_str()
+                    .or_else(|| error.as_str())
+                    .or_else(|| answer[0]["error"]["message"].as_str())
+                    .map(|said| format!(": {}", said.chars().take(160).collect::<String>()))
+            })
+            .unwrap_or_default();
         return Err(match status.as_u16() {
             429 => failed(
                 retry_after.unwrap_or(60).clamp(5, 3600),
-                "rate limited".into(),
+                format!("rate limited{said}"),
             ),
-            401 | 403 => failed(3600, "key refused".into()),
-            400 | 404 | 422 => failed(
-                600,
-                format!("refused the request ({status}); check the model"),
-            ),
-            _ => failed(30, format!("answered {status}")),
+            401 | 403 => failed(3600, format!("key refused ({status}){said}")),
+            400 | 404 | 422 => failed(600, format!("refused the request ({status}){said}")),
+            _ => failed(30, format!("answered {status}{said}")),
         });
     }
     let bytes = response
         .bytes()
         .await
-        .map_err(|_| failed(30, "answer cut off".into()))?;
+        .map_err(|error| failed(30, request_error(&error)))?;
     let answer: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| failed(60, "answer isn't JSON".into()))?;
     let content = answer["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| failed(60, "answer has no text".into()))?;
     parse(content, count).ok_or_else(|| failed(30, "answer isn't the translations".into()))
+}
+
+/// Why a request failed, in words, without the address it went to.
+fn request_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        return "too slow, timed out".into();
+    }
+    if error.is_connect() {
+        return "couldn't connect".into();
+    }
+    let mut words = error.to_string();
+    if let Some(at) = words.find(" for url") {
+        words.truncate(at);
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        words.push_str(": ");
+        words.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    words.chars().take(200).collect()
 }
 
 /// The JSON array in a model's answer, past any reasoning or fences, if
