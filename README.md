@@ -27,8 +27,13 @@ N'utilise pas « Update » dans Paramètres → About : il installerait la versi
 - Bouton rond pour revenir tout en bas d'un salon d'un coup.
 - Clic sur « Voice connected » : ouvre le salon vocal.
 
+**Traducteur IA**
+- Bouton de traduction dans l'en-tête d'un salon : 1er clic = tout en **français**, 2e = en **anglais**, 3e = off. Seuls les messages des autres sont traduits, par paquets de 20, et gardés en cache (un message n'est demandé qu'une fois).
+- Les clés API se mettent dans Paramètres → **Translator** : Groq, Gemini, Mistral, OpenRouter, Cerebras, GitHub Models, Cohere, NVIDIA, Hugging Face, SambaNova. **Add a key** pour en mettre plusieurs par service. Le modèle de chaque service est modifiable.
+- Les services sont essayés dans cet ordre : une clé rate limitée, refusée ou en panne se met en pause et la suivante prend le relais. Les clés restent sur ton PC (`translate.json`), jamais dans les logs.
+
 **Emojis**
-- Tous les emojis custom sont utilisables sans Nitro. Ceux que tu n'as pas le droit d'utiliser partent en lien d'image, comme FakeNitro de BetterDiscord.
+- Tous les emojis custom sont utilisables sans Nitro dans les messages. Ceux que tu n'as pas le droit d'utiliser partent en lien d'image, comme FakeNitro de BetterDiscord. (Pas en réaction : Discord les refuse.)
 
 **Spotify**
 - Mini-lecteur Spotify en bas à gauche, au-dessus de l'appel : pochette, titre, temps, précédent / pause-lecture / suivant (contrôle = Spotify Premium). L'activité « Écoute Spotify » elle-même est maintenant dans la version officielle.
@@ -37,7 +42,7 @@ N'utilise pas « Update » dans Paramètres → About : il installerait la versi
 - Les jeux protégés par un anti-cheat (VALORANT avec Vanguard…) sont détectés tout seuls avec leur vraie fiche Discord (nom + image), plus besoin de les ajouter à la main.
 
 **Paramètres**
-- Paramètres → Discord : la liste des comptes bloqués est repliée derrière un bouton **See blocked accounts**.
+- Paramètres → Discord : la liste des comptes bloqués est repliée derrière un bouton **See blocked accounts** (les comptes ignorés restent affichés).
 
 ## Licence
 

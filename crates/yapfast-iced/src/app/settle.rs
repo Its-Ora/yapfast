@@ -21,6 +21,7 @@ impl App {
     pub fn ctx(&self) -> Ctx<'_> {
         Ctx {
             look: self.look(),
+            fork: &self.fork,
             pictures: &self.win.pictures,
             app: &self.client.app,
             state: self.client.state(),

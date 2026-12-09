@@ -23,6 +23,8 @@ use crate::{
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     pub look: Look<'a>,
+    /// Fork: what the fork's parts hold.
+    pub fork: &'a crate::fork::State,
     /// The pictures made to draw, and the moving ones playing.
     pub pictures: &'a Pictures,
     /// The core, and its state.

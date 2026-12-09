@@ -595,6 +595,9 @@ pub fn unfold(app: &mut App, item: &str) -> Task<Message> {
 /// Row `index`'s text laid out, as it shows now.
 pub fn body_for(app: &App, index: usize) -> Option<Laid> {
     let message = row_message(app, index)?;
+    // Fork: a translated message shows its translation.
+    let translated = crate::fork::translate::translated(app, message);
+    let message: &ChatMessage = translated.as_ref().unwrap_or(message);
     let revealed = &app.timeline.revealed;
     Some(body_of(
         message,

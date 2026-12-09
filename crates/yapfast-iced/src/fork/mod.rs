@@ -4,10 +4,12 @@
 //! - [`hidden`]: servers and folders hidden from the rail, and Show All.
 //! - [`dm_groups`]: the DM list's named, coloured groups.
 //! - [`spotify`]: the Spotify player over the account panel.
+//! - [`translate`]: the translator by AI.
 
 pub mod dm_groups;
 pub mod hidden;
 pub mod spotify;
+pub mod translate;
 
 use iced::Task;
 
@@ -20,6 +22,8 @@ pub struct State {
     pub renaming: Option<(String, String)>,
     /// What Spotify last played, kept while it's paused.
     pub spotify: spotify::Held,
+    /// The translator's keys, translations and batches.
+    pub translate: translate::State,
 }
 
 /// What's done in the fork's parts.
@@ -33,6 +37,8 @@ pub enum Event {
     OpenServer(String),
     /// A button of the Spotify player.
     Spotify(yapfast_core::chat::SpotifyControl),
+    /// The translator's button, settings and answers.
+    Translate(translate::Event),
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -59,6 +65,7 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             app.sync()
         }
         Event::Spotify(control) => spotify::control(app, control),
+        Event::Translate(event) => translate::update(app, event),
     }
 }
 

@@ -148,6 +148,8 @@ pub enum Section {
     ConnectedApps,
     Keybinds,
     About,
+    /// Fork: the translator's keys.
+    Translator,
 }
 
 impl Section {
@@ -179,6 +181,7 @@ impl Section {
             Section::ConnectedApps => "Connected Apps",
             Section::Keybinds => "Keybinds",
             Section::About => "About",
+            Section::Translator => "Translator",
         }
     }
 
@@ -201,6 +204,7 @@ impl Section {
             Section::ConnectedApps => Icon::Chain,
             Section::Keybinds => Icon::Keyboard,
             Section::About => Icon::Help,
+            Section::Translator => Icon::Languages,
         }
     }
 }
@@ -229,6 +233,7 @@ const GROUPS: [(&str, &[Section]); 4] = [
             Section::Keybinds,
             Section::Accessibility,
             Section::LanguageTime,
+            Section::Translator,
         ],
     ),
     (
@@ -1146,6 +1151,9 @@ impl<'a> Page<'a> {
             Section::ConnectedApps => self.connected_apps_page(),
             Section::Keybinds => self.keybinds_page(),
             Section::About => self.about_page(),
+            Section::Translator => {
+                crate::fork::translate::settings_page(self.cx.look, &self.cx.fork.translate)
+            }
         };
         let line = bar(theme.line, Length::Fill, 1);
         let bar_over = (section == Section::Profiles && !searching)

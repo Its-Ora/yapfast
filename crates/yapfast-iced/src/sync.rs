@@ -427,6 +427,8 @@ impl App {
         tasks.push(crate::call::call_sync(self));
         // Fork: what Spotify plays, for its player.
         crate::fork::spotify::sync(self);
+        // Fork: the shown channel's next batch to translate.
+        tasks.push(crate::fork::translate::pump(self));
         {
             let mut cx = crate::ctx::cx!(self);
             tasks.push(self.viewer.sync(&mut cx));
@@ -733,6 +735,10 @@ impl App {
                     return old_looks[before].body.clone();
                 }
                 let message = &messages[index];
+                // Fork: a translated message shows its translation.
+                let translated = crate::fork::translate::translated(self, message);
+                let message: &yapfast_core::chat::ChatMessage =
+                    translated.as_ref().unwrap_or(message);
                 Arc::new(timeline::body_of(message, mention, ink, muted, |spoiler| {
                     revealed.contains(&format!("{}/{spoiler}", message.item))
                 }))

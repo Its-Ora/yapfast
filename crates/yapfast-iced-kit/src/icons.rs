@@ -377,6 +377,8 @@ pub enum Icon {
     /// Fork: the Spotify player's buttons.
     SkipBack,
     SkipForward,
+    /// Fork: the translator's button.
+    Languages,
     /// A window with an arrow into it: a pop-out's Return.
     WindowReturn,
     Connection(ConnectionIcon),
@@ -658,6 +660,7 @@ impl Icon {
             Icon::CopyPlus => icon!("copy-plus.svg"),
             Icon::SkipBack => icon!("skip-back.svg"),
             Icon::SkipForward => icon!("skip-forward.svg"),
+            Icon::Languages => icon!("languages.svg"),
             Icon::WindowReturn => icon!("window-return.svg"),
             Icon::VideoOff => icon!("video-off.svg"),
             Icon::Maximize => icon!("maximize.svg"),

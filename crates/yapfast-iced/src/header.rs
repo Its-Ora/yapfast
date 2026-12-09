@@ -671,6 +671,8 @@ fn header_buttons<'a>(ctx: crate::ctx::Ctx<'a>) -> Vec<Element<'a, Message>> {
     if header.members_available && header.direct {
         buttons.push(members_toggle(ctx, members, shown));
     }
+    // Fork: the translator's button.
+    buttons.extend(crate::fork::translate::header_button(ctx));
     if let Some(placeholder) = &header.search {
         buttons.push(crate::search::header_search(
             ctx.searching,
