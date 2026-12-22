@@ -47,6 +47,7 @@
 // /_control/burst tells how many it has posted. POST /_control/speakers-start
 // makes Bob, Carol and Dave speak a tone without pause in every call Alice is
 // in, and /_control/speakers-stop stops them.
+// POST /_control/webhook posts as two names on one webhook in #general.
 // POST /_control/chat-start makes Bob post in
 // #general every 2 s; POST /_control/chat-stop stops him. POST
 // /_control/activity-stale says the member list's Activity feed is stale, and
@@ -61,7 +62,13 @@
 // &left that they left (op 13). POST /_control/voice-drop closes her call's voice
 // connections with 4015, as a voice server restarting does, for them to
 // resume with op 7. Add ?failures=N to reject the first N call reconnect
-// handshakes while the voice server restarts. POST /_control/voice-discovery?off makes the voice
+// handshakes while the voice server restarts, or ?silent to have the server
+// stop answering them, heartbeats included, instead. POST
+// /_control/stream-drop drops Alice's own stream connections without a close
+// frame (?code=N closes with N; ?silent stops answering instead; ?viewer
+// drops those of the streams she watches), for her to resume them, and with
+// ?refuse refuses the resumes with 4006, for her to identify again; GET
+// counts the resumes and identifies since. POST /_control/voice-discovery?off makes the voice
 // server ignore UDP address discovery, so that joining fails as a blocked
 // network makes it, and without ?off answer again. Each call connection gets an RTCP receiver report about
 // its audio every 50 packets, as Discord's voice server sends; POST
@@ -160,6 +167,10 @@
 // as `since` on each relationship says. GET /users/{id}/badges gives Bob's playing time its level,
 // GET /_control/badge-reads counts those requests, and /assets/content/ serves
 // the level's SVGs.
+// POST /_control/voice-activity?user=bob&instance=ID starts a Discord Activity
+// where someone is in voice, with EMBEDDED_ACTIVITY_UPDATE_V2, and with ?stop
+// ends it. /assets/{hash}.mp3, where the web client's own sounds are, serves
+// testing/fixtures' MP3 tone.
 // Bob's Factorio has two Rich Presence buttons, "Join the factory" and "Mod
 // list", whose labels alone his presence carries, with its session_id, as
 // others' presences mostly come. GET
@@ -474,6 +485,8 @@ const BEA: User = { id: "1400000000000000099", username: "bea", global_name: "Be
 // changes through the next READY.
 let apiToken = TOKEN;
 let refreshingTo: string | null = null;
+// Reject just the next Identify, even when REST still accepts the same login.
+let rejectIdentify = false;
 /** Whether Alice has Nitro: `--nitro`, or POST /_control/nitro, with ?off
  *  to take it away again, which tells her session with USER_UPDATE. */
 let nitro = args.nitro;
@@ -1416,6 +1429,7 @@ type Message = {
   id: string;
   channel: string;
   author: User;
+  webhook?: boolean;
   content: string;
   type: number;
   nonce?: string;
@@ -1529,6 +1543,7 @@ function wireMessage(message: Message, origin: string, nested = false): Record<s
     flags: (threads.has(message.id) && message.channel !== message.id ? 1 << 5 : 0) | (message.flags ?? 0),
     components: message.components?.(origin) ?? [],
   };
+  if (message.webhook) wire.webhook_id = message.author.id;
   if (message.nonce) wire.nonce = message.nonce;
   if (message.interaction) {
     wire.application_id = message.interaction.application;
@@ -1692,6 +1707,7 @@ function previewUpdate(message: Message, origin: string) {
 /** A message as the gateway dispatches it: with the server and the author's member. */
 function dispatched(message: Message, origin: string) {
   if (privates.has(message.channel)) return wireMessage(message, origin);
+  if (message.webhook) return { ...wireMessage(message, origin), ...guildOf(message.channel) };
   const { user: _, ...profile } = memberIn(guildOf(message.channel).guild_id, message.author);
   return { ...wireMessage(message, origin), ...guildOf(message.channel), member: profile };
 }
@@ -1985,6 +2001,7 @@ type Thread = {
   members: Map<string, number>;
   /** A forum post's tags, by id, and whether it's pinned to the top. */
   tags?: string[]; pinned?: boolean;
+  settings?: { flags: number; muted: boolean; mute_config: unknown };
 };
 const threads = new Map<string, Thread>();
 
@@ -1992,7 +2009,7 @@ const threads = new Map<string, Thread>();
 function wireThreadMember(thread: Thread) {
   return {
     id: thread.id, user_id: ALICE, join_timestamp: iso(thread.members.get(ALICE)!), flags: 1,
-    muted: false, mute_config: null,
+    muted: false, mute_config: null, ...thread.settings,
   };
 }
 
@@ -2329,6 +2346,12 @@ type SocketData = {
   ssrc?: number;
   /** A viewer's stream, which starts once it asks for video with op 15. */
   waiting?: { key: Buffer; ssrc: number };
+  /** A voice connection the server went silent on: it answers nothing,
+   *  heartbeats included, while its media goes on. */
+  silent?: boolean;
+  /** A stream connection the server dropped, whose media goes on for its
+   *  resume. */
+  dropped?: boolean;
   /** A call connection's transport key, once it selected the protocol. */
   callKey?: Buffer;
   /** The cameras on in this call, by who films, as op 12 announced them. */
@@ -3540,6 +3563,11 @@ function gatewayMessage(ws: Socket, text: string) {
       send(ws, 11, null);
       break;
     case 2: // Identify
+      if (rejectIdentify) {
+        rejectIdentify = false;
+        ws.close(4004, "Authentication failed.");
+        return;
+      }
       if (d.token !== apiToken && d.token !== SECOND_TOKEN) {
         console.error("gateway: identify with an unexpected token; closing");
         ws.close(4004, "Authentication failed.");
@@ -3711,7 +3739,9 @@ function gatewayMessage(ws: Socket, text: string) {
     case 31:
       // Request soundboard sounds: one SOUNDBOARD_SOUNDS for each server.
       for (const id of d.guild_ids ?? []) {
-        send(ws, 0, { guild_id: id, soundboard_sounds: id === GUILD ? serverSounds : [] }, "SOUNDBOARD_SOUNDS");
+        // The list names its server. Each sound can omit that field.
+        const sounds = id === GUILD ? serverSounds.map(({ guild_id: _, ...sound }) => sound) : [];
+        send(ws, 0, { guild_id: id, soundboard_sounds: sounds }, "SOUNDBOARD_SOUNDS");
       }
       break;
     case 43: {
@@ -4012,6 +4042,7 @@ type Received = {
   offers: { name: string; payloadType: number; encode: boolean }[];
   socket?: StreamSocket;
   announced: unknown;
+  maxFramerate?: number;
   packets: number;
   undecryptable: number;
   /** Packets dropped as Discord drops them: without the stream id op 12
@@ -4069,6 +4100,10 @@ const discovery = { drop: 0, dropped: 0, answered: 0 };
 const callAudio = new Map<number, CallAudio>();
 /** Each call connection's SSRC by its voice session, for resuming. */
 const callSessions = new Map<string, number>();
+/** Each stream connection's SSRC by its stream token, for resuming; and
+ *  POST /_control/stream-drop's resumes and refusals. */
+const streamSessions = new Map<string, number>();
+const streamRecovery = { refuse: false, resumes: 0, identifies: 0 };
 /** Each closed call connection's key, by SSRC, for its resume. */
 const resumedKeys = new Map<number, Buffer>();
 /** Bob's voice in calls: Opus packets from testing/fixtures/voice-tone.ogg. */
@@ -5156,6 +5191,7 @@ function voiceMessage(ws: Socket, text: string) {
   }
   const d = payload.d ?? {};
   const reply = (op: number, data: unknown) => ws.send(JSON.stringify({ op, d: data }));
+  if (ws.data.silent) return;
   if (payload.op === 7) {
     voiceRecovery.resumes++;
     if (voiceRecovery.holdResume) return;
@@ -5187,8 +5223,11 @@ function voiceMessage(ws: Socket, text: string) {
       if (d.token === MOVED_VOICE_TOKEN) {
         for (const old of voiceSockets) if (old.data.voiceToken === VOICE_TOKEN) old.close(4014, "Disconnected.");
       }
-      if (String(d.token).startsWith("stream-token-")) ws.data.stream = String(d.token).slice("stream-token-".length);
-      else callSessions.set(String(d.session_id), ws.data.ssrc);
+      if (String(d.token).startsWith("stream-token-")) {
+        ws.data.stream = String(d.token).slice("stream-token-".length);
+        streamSessions.set(String(d.token), ws.data.ssrc);
+        streamRecovery.identifies++;
+      } else callSessions.set(String(d.session_id), ws.data.ssrc);
       reply(2, {
         ssrc: ws.data.ssrc,
         ip: args.host,
@@ -5273,6 +5312,25 @@ function voiceMessage(ws: Socket, text: string) {
       break;
     }
     case 7: { // Resume: the session carries on, with its SSRC and key.
+      if (String(d.token).startsWith("stream-token-")) {
+        // A stream's too, with what the fake received of it so far, or
+        // the viewer's video going on.
+        const ssrc = streamSessions.get(String(d.token));
+        const record = ssrc ? received.get(ssrc + 1) : undefined;
+        const watcher = ssrc ? watchers.get(ssrc) : undefined;
+        streamRecovery.resumes++;
+        if (!ssrc || !(record || watcher) || streamRecovery.refuse) {
+          if (watcher) clearInterval(watcher.timer);
+          ws.close(4006, "Session is no longer valid.");
+          return;
+        }
+        ws.data.ssrc = ssrc;
+        ws.data.voiceToken = String(d.token);
+        ws.data.stream = record?.stream ?? watcher!.stream;
+        if (record) record.socket = ws;
+        reply(9, null);
+        break;
+      }
       const ssrc = callSessions.get(String(d.session_id));
       const old = ssrc ? [...voiceSockets].find((other) => other !== ws && other.data.ssrc === ssrc) : undefined;
       const call = ssrc ? callAudio.get(ssrc) : undefined;
@@ -5299,7 +5357,11 @@ function voiceMessage(ws: Socket, text: string) {
     }
     case 12: { // Video attributes
       const stream = received.get(d.video_ssrc);
-      if (stream) stream.announced = d.streams?.[0]?.max_resolution ?? null;
+      if (stream) {
+        const layer = d.streams?.[0];
+        stream.announced = layer?.max_resolution ?? null;
+        stream.maxFramerate = layer?.max_framerate;
+      }
       if (ws.data.callKey && ws.data.ssrc) receiveCallCamera(ws, d);
       break;
     }
@@ -7295,6 +7357,20 @@ async function api(req: Request, path: string, origin: string): Promise<Response
   // `archived` picks a kind, `name` finds them by the words of their names,
   // the newest message first, `limit` from the `offset`th. The first search
   // of each channel answers 202, as Discord's does while it indexes it.
+  if ((m = path.match(/^\/channels\/(\d+)\/thread-members\/@me\/settings$/)) && method === "PATCH") {
+    const thread = threads.get(m[1]!);
+    if (!thread?.members.has(ALICE)) return json({ message: "Missing Access", code: 50001 }, 403);
+    const body = await req.json() as { flags?: number; muted?: boolean; mute_config?: unknown };
+    const before = wireThreadMember(thread);
+    thread.settings = {
+      flags: body.flags === undefined ? before.flags : (body.flags & 14) | (before.flags & 1),
+      muted: body.muted ?? before.muted,
+      mute_config: body.mute_config !== undefined ? body.mute_config : before.mute_config,
+    };
+    const member = wireThreadMember(thread);
+    dispatch("THREAD_MEMBER_UPDATE", { ...member, guild_id: GUILD });
+    return json(member);
+  }
   if ((m = path.match(/^\/channels\/(\d+)\/thread-members\/@me$/)) && ["POST", "PUT", "DELETE"].includes(method)) {
     const thread = threads.get(m[1]!);
     if (!thread || !visibleThread(thread)) return notFound("Unknown Channel", 10003);
@@ -7792,6 +7868,57 @@ async function api(req: Request, path: string, origin: string): Promise<Response
       dispatch("MESSAGE_CREATE", dispatched(post(id, users.alice, "", Date.now(), { type: 5 }), origin));
     }
     return json(wire);
+  }
+  if ((m = path.match(/^\/channels\/(\d+)$/)) && threads.has(m[1]!)) {
+    const thread = threads.get(m[1]!)!;
+    const parent = guildChannels().find((channel) => channel.id === thread.parent);
+    if (!parent) return notFound("Unknown Channel", 10003);
+    const held = alicePermissionsIn(parent);
+    const manages = (held & (1n << 34n)) !== 0n;
+    if (!manages && !visibleThread(thread)) return notFound("Unknown Channel", 10003);
+    if (method === "DELETE") {
+      if (!manages) return json({ message: "Missing Permissions", code: 50013 }, 403);
+      const wire = wireThread(thread);
+      threads.delete(thread.id);
+      messages.delete(thread.id);
+      dispatch("THREAD_DELETE", { id: thread.id, guild_id: GUILD, parent_id: thread.parent, type: thread.type });
+      return json(wire);
+    }
+    if (method === "PATCH") {
+      const body = await req.json().catch(() => ({})) as Record<string, unknown>;
+      const { name, applied_tags: tags, archived } = body;
+      if (("name" in body && (typeof name !== "string" || !name.trim() || [...name.trim()].length > 100)) ||
+        ("archived" in body && typeof archived !== "boolean") ||
+        ("applied_tags" in body && (thread.parent !== FORUM || !Array.isArray(tags) ||
+          (forumRequiresTag && tags.length === 0) || tags.length > 5 || new Set(tags).size !== tags.length ||
+          tags.some((id) => !FORUM_TAGS.some((tag) => tag.id === id))))) {
+        return json({ message: "Invalid Form Body", code: 50035 }, 400);
+      }
+      if (thread.archived && archived !== false) {
+        return json({ message: "Thread is archived", code: 50083 }, 400);
+      }
+      const send = (1n << 11n) | (1n << 38n);
+      const reopens = archived === false && !thread.locked && (held & send) === send &&
+        name === undefined && tags === undefined;
+      const edits = !thread.locked && thread.owner.id === ALICE && archived !== false;
+      if (!manages && !edits && !reopens) {
+        return json({ message: "Missing Permissions", code: 50013 }, 403);
+      }
+      if (Array.isArray(tags)) {
+        if (!manages && FORUM_TAGS.some((tag) => tag.moderated && tags.includes(tag.id) !== !!thread.tags?.includes(tag.id))) {
+          return json({ message: "Missing Permissions", code: 50013 }, 403);
+        }
+        thread.tags = tags;
+      }
+      if (typeof name === "string") thread.name = name.trim();
+      if (typeof archived === "boolean" && archived !== thread.archived) {
+        thread.archived = archived;
+        thread.archiveChanged = Date.now();
+      }
+      const wire = wireThread(thread);
+      dispatch("THREAD_UPDATE", wire);
+      return json(wire);
+    }
   }
   if ((m = path.match(/^\/channels\/(\d+)$/)) && guildChannels().some((channel) => channel.id === m![1])) {
     const id = m[1]!;
@@ -9776,7 +9903,7 @@ const server = Bun.serve<SocketData>({
       return new Response(`address discovery ${discoveryOff ? "ignored" : "answered"}\n`);
     }
     if (req.method === "POST" && path === "/_control/voice-drop") {
-      const calls = [...voiceSockets].filter((ws) => !ws.data.stream && ws.data.callKey);
+      const calls = [...voiceSockets].filter((ws) => !ws.data.stream && ws.data.callKey && !ws.data.silent);
       voiceRecovery.failures = Number(url.searchParams.get("failures") ?? 0);
       voiceRecovery.holdResume = url.searchParams.has("hold-resume");
       voiceRecovery.rateLimit = url.searchParams.has("rate-limit-reconnect");
@@ -9784,8 +9911,35 @@ const server = Bun.serve<SocketData>({
       voiceRecovery.limited = 0;
       const code = Number(url.searchParams.get("code") ?? 4015);
       const reason = code === 4015 ? "Voice server crashed." : "Call terminated.";
-      for (const ws of calls) ws.close(code, reason);
+      for (const ws of calls) {
+        if (url.searchParams.has("silent")) ws.data.silent = true;
+        else ws.close(code, reason);
+      }
       return new Response(`dropped ${calls.length} call connection(s)\n`, { status: calls.length ? 200 : 409 });
+    }
+    if (req.method === "POST" && path === "/_control/stream-drop") {
+      // The server Alice streams to drops her stream's connection without a
+      // word, as one restarting or draining does, or with ?code=N; with
+      // ?silent it stops answering instead. ?viewer does it to the streams
+      // she watches. With ?refuse it then refuses her resumes, for her to
+      // identify again. The media goes on meanwhile, as Discord's does.
+      const viewer = url.searchParams.has("viewer");
+      const streaming = [...voiceSockets].filter((ws) =>
+        ws.data.stream && !ws.data.silent && ws.data.stream.endsWith(`:${ALICE}`) !== viewer);
+      streamRecovery.refuse = url.searchParams.has("refuse");
+      streamRecovery.resumes = 0;
+      streamRecovery.identifies = 0;
+      const code = url.searchParams.get("code");
+      for (const ws of streaming) {
+        ws.data.dropped = true;
+        if (url.searchParams.has("silent")) ws.data.silent = true;
+        else if (code) ws.close(Number(code), "Stream server crashed.");
+        else ws.terminate();
+      }
+      return new Response(`dropped ${streaming.length} stream connection(s)\n`, { status: streaming.length ? 200 : 409 });
+    }
+    if (req.method === "GET" && path === "/_control/stream-drop") {
+      return Response.json({ resumes: streamRecovery.resumes, identifies: streamRecovery.identifies });
     }
     if (req.method === "GET" && path === "/_control/voice-drop") {
       return Response.json({ resumes: voiceRecovery.resumes, limited: voiceRecovery.limited });
@@ -9815,6 +9969,25 @@ const server = Bun.serve<SocketData>({
       for (const ws of voiceSockets) if (!ws.data.stream && ws.data.callKey) ws.close(4014, "Disconnected.");
       setTimeout(name, 40);
       return new Response(`moved Alice to ${to}\n`);
+    }
+    if (req.method === "POST" && path === "/_control/voice-activity") {
+      const user = users[url.searchParams.get("user") ?? "bob"];
+      const state = user && voice.get(user.id);
+      if (!state) return new Response("name someone in a call\n", { status: 400 });
+      const instance = url.searchParams.get("instance") ?? "1420621242070732950";
+      const kind = state.guild ? "gc" : "pc";
+      const id = [kind, state.guild, state.channel].filter(Boolean).join("-");
+      dispatch("EMBEDDED_ACTIVITY_UPDATE_V2", {
+        application_id: "1211781489931452447",
+        composite_instance_id: `i-${instance}-${id}`,
+        launch_id: instance,
+        guild_id: state.guild,
+        location: { id, kind, channel_id: state.channel, guild_id: state.guild },
+        participants: url.searchParams.has("stop")
+          ? []
+          : [{ user_id: user.id, session_id: state.session, nonce: null }],
+      });
+      return new Response("updated voice activity\n");
     }
     if (req.method === "POST" && path === "/_control/voice-kick") {
       // Someone disconnects Alice from voice: her voice state has no
@@ -9898,6 +10071,9 @@ const server = Bun.serve<SocketData>({
     if (path === "/_control/list-requests") return Response.json(listRequests);
     if (path === "/_control/note-reads") return Response.json(noteReads);
     if (path === "/_control/badge-reads") return Response.json(badgeReads);
+    if (/^\/assets\/[0-9a-f]{16}\.mp3$/.test(path)) {
+      return new Response(soundFiles.mp3, { headers: { "Content-Type": "audio/mpeg" } });
+    }
     if (path === "/_control/activity-metadata-reads") return Response.json(activityMetadataReads);
     if (path === "/_control/collectible-animations") return Response.json(collectibleAnimations);
     if (req.method === "POST" && path === "/_control/note-elsewhere") {
@@ -9974,6 +10150,25 @@ const server = Bun.serve<SocketData>({
         send(ws, 7, null);
       }
       return new Response("asked gateways to reconnect\n");
+    }
+    if (req.method === "POST" && path === "/_control/reject-identify") {
+      rejectIdentify = true;
+      return new Response("next Identify will fail\n");
+    }
+    if (req.method === "POST" && path === "/_control/reject-login") {
+      const via = await req.text();
+      if (via === "rest") {
+        // Leave the Gateway running until the client notices the REST refusal.
+        apiToken = "revoked";
+      } else {
+        const configuration = via === "configuration";
+        for (const ws of sockets) {
+          if (ws.data.identified && !ws.data.bea) {
+            ws.close(configuration ? 4012 : 4004, configuration ? "Invalid API version." : "Authentication failed.");
+          }
+        }
+      }
+      return new Response("rejected login\n");
     }
     if (req.method === "POST" && path === "/_control/refresh-token") {
       refreshingTo = (await req.text()).trim();
@@ -10092,6 +10287,20 @@ const server = Bun.serve<SocketData>({
     }
     if (req.method === "POST" && path === "/_control/components") {
       return new Response(`${postComponents(origin)}\n`);
+    }
+    if (req.method === "POST" && path === "/_control/webhook") {
+      const speak = (username: string, avatar: string, text: string) => {
+        const author = { id: "1400000000000000888", username, global_name: null, avatar, bot: true };
+        const message = post(GENERAL, author, text, Date.now(), { webhook: true });
+        dispatch("MESSAGE_CREATE", dispatched(message, origin));
+        return message;
+      };
+      const first = speak("Robin", "robin", "Are we still meeting at the station?");
+      speak("Sam", "sam", "Yes, at six.");
+      speak("Sam", "sam", "I'll bring the tickets.");
+      const reply = post(GENERAL, users.bob, "See you there!", Date.now(), { reply: first.id });
+      dispatch("MESSAGE_CREATE", dispatched(reply, origin));
+      return new Response(first.id);
     }
     if (req.method === "POST" && path === "/_control/unlooked-reply") {
       const channel = url.searchParams.get("channel") ?? GENERAL;
@@ -10619,7 +10828,9 @@ const server = Bun.serve<SocketData>({
         remoteLogins.delete(ws);
         return;
       }
-      if (ws.data.voice && ws.data.ssrc) clearInterval(watchers.get(ws.data.ssrc)?.timer);
+      // A dropped viewer's video goes on for its resume, which takes its SSRC.
+      const resumed = [...voiceSockets].some((other) => other !== ws && other.data.ssrc === ws.data.ssrc);
+      if (ws.data.voice && ws.data.ssrc && !ws.data.dropped && !resumed) clearInterval(watchers.get(ws.data.ssrc)?.timer);
       if (ws.data.voice && ws.data.ssrc) for (const name of ws.data.cameras ?? []) stopCamera(ws, filmers[name]!.ssrc + 1);
       if (ws.data.voice && ws.data.ssrc && ws.data.callKey) resumedKeys.set(ws.data.ssrc, ws.data.callKey);
       voiceSockets.delete(ws);

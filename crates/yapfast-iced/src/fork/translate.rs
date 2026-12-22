@@ -65,6 +65,9 @@ pub struct Service {
     pub name: &'static str,
     pub url: &'static str,
     pub model: &'static str,
+    /// Whether it takes `reasoning_effort`: its model then thinks little,
+    /// as a translation needs, and answers sooner.
+    pub effort: bool,
     /// Where its keys are made.
     pub keys_at: &'static str,
 }
@@ -75,14 +78,16 @@ pub const SERVICES: [Service; 10] = [
         id: "groq",
         name: "Groq",
         url: "https://api.groq.com/openai/v1/chat/completions",
-        model: "llama-3.3-70b-versatile",
+        model: "openai/gpt-oss-120b",
+        effort: true,
         keys_at: "console.groq.com/keys",
     },
     Service {
         id: "gemini",
         name: "Google Gemini",
         url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-        model: "gemini-flash-latest",
+        model: "gemini-3.8-flash",
+        effort: true,
         keys_at: "aistudio.google.com/apikey",
     },
     Service {
@@ -90,6 +95,7 @@ pub const SERVICES: [Service; 10] = [
         name: "Mistral",
         url: "https://api.mistral.ai/v1/chat/completions",
         model: "mistral-small-latest",
+        effort: false,
         keys_at: "console.mistral.ai/api-keys",
     },
     Service {
@@ -97,6 +103,7 @@ pub const SERVICES: [Service; 10] = [
         name: "OpenRouter",
         url: "https://openrouter.ai/api/v1/chat/completions",
         model: "openrouter/free",
+        effort: false,
         keys_at: "openrouter.ai/keys",
     },
     Service {
@@ -104,6 +111,7 @@ pub const SERVICES: [Service; 10] = [
         name: "Cerebras",
         url: "https://api.cerebras.ai/v1/chat/completions",
         model: "gpt-oss-120b",
+        effort: true,
         keys_at: "cloud.cerebras.ai",
     },
     Service {
@@ -111,6 +119,7 @@ pub const SERVICES: [Service; 10] = [
         name: "GitHub Models",
         url: "https://models.github.ai/inference/chat/completions",
         model: "openai/gpt-4.1-mini",
+        effort: false,
         keys_at: "github.com/settings/tokens (models: read)",
     },
     Service {
@@ -118,6 +127,7 @@ pub const SERVICES: [Service; 10] = [
         name: "Cohere",
         url: "https://api.cohere.ai/compatibility/v1/chat/completions",
         model: "command-a-03-2025",
+        effort: false,
         keys_at: "dashboard.cohere.com/api-keys",
     },
     Service {
@@ -125,6 +135,7 @@ pub const SERVICES: [Service; 10] = [
         name: "NVIDIA NIM",
         url: "https://integrate.api.nvidia.com/v1/chat/completions",
         model: "meta/llama-3.3-70b-instruct",
+        effort: false,
         keys_at: "build.nvidia.com",
     },
     Service {
@@ -132,6 +143,7 @@ pub const SERVICES: [Service; 10] = [
         name: "Hugging Face",
         url: "https://router.huggingface.co/v1/chat/completions",
         model: "meta-llama/Llama-3.3-70B-Instruct",
+        effort: false,
         keys_at: "huggingface.co/settings/tokens",
     },
     Service {
@@ -139,6 +151,7 @@ pub const SERVICES: [Service; 10] = [
         name: "SambaNova",
         url: "https://api.sambanova.ai/v1/chat/completions",
         model: "Meta-Llama-3.3-70B-Instruct",
+        effort: false,
         keys_at: "cloud.sambanova.ai/apis",
     },
 ];
@@ -443,6 +456,7 @@ pub fn pump(app: &mut App) -> Task<Message> {
                     at: (at, key),
                     name: service.name,
                     url: service.url,
+                    effort: service.effort,
                     model: model.clone(),
                     key: typed,
                 })
@@ -492,6 +506,7 @@ struct Try {
     at: (usize, usize),
     name: &'static str,
     url: &'static str,
+    effort: bool,
     model: String,
     key: String,
 }
@@ -592,6 +607,9 @@ async fn ask(
 ) -> Result<Vec<String>, Failed> {
     let mut body = body.clone();
     body["model"] = attempt.model.clone().into();
+    if attempt.effort {
+        body["reasoning_effort"] = "low".into();
+    }
     let failed = |rest: u64, why: String| Failed {
         rest: Duration::from_secs(rest),
         why,

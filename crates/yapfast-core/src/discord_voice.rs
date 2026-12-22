@@ -57,9 +57,12 @@ impl Share {
         } else {
             stream_worker::Source::Screen
         };
-        let (worker, frames, reports) = Worker::share(source, quality, state.stream_audio)?;
+        let (worker, frames, reports) = Worker::share(source, quality, state.stream_audio.clone())?;
         state.sharing = Some(Sharing {
             phase: SharePhase::Choosing,
+            resolution: quality.resolution,
+            source_size: None,
+            source_title: None,
             gpu_encoding_fallback: false,
             frames: Arc::new(frames),
             viewers: vec![],
@@ -485,6 +488,9 @@ pub(crate) async fn call(
     let sending: Arc<std::sync::Mutex<Option<(std::time::Instant, StreamStats)>>> = Arc::default();
     let receiving: Arc<std::sync::Mutex<Option<(std::time::Instant, WatchStats)>>> = Arc::default();
     let mut soundboard = Soundboard::start(discord, guild);
+    // The soundboard sounds sent to Discord and not yet answered, which a
+    // leave waits for.
+    let mut sending_sounds: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let (sound_events, mut sounds) = mpsc::unbounded_channel();
     {
         let (discord, events) = (discord.clone(), sound_events.clone());
@@ -563,6 +569,9 @@ pub(crate) async fn call(
         // Alone in a one-to-one call since the last time this became so,
         // and the call ends when `alone_until` comes.
         let mut by_myself = false;
+        // Someone moved this account, which shows with the people there: the
+        // last channel's going after it would sound like one leaving.
+        let mut moved_here = false;
         let alone_until = tokio::time::sleep(IDLE_DISCONNECT);
         tokio::pin!(alone_until);
         loop {
@@ -588,7 +597,7 @@ pub(crate) async fn call(
                 &cameras,
             );
             cameras.ask(&mut call, participants.iter().filter(|person| !person.local).count());
-            if participants != state.participants {
+            if participants != state.participants || std::mem::take(&mut moved_here) {
                 state.participants = participants;
                 snapshots.send_replace(state.clone());
             }
@@ -740,12 +749,43 @@ pub(crate) async fn call(
                             state.camera_phase = CameraPhase::Off;
                         }
                         Some(Command::StreamAudio(audio)) => {
-                            state.share_audio(audio);
+                            state.share_audio(audio.clone());
                             Chosen::write(remembered, state);
                             if let Some(going) = share.as_mut()
                                 && let Err(error) = going.worker.tell(&stream_worker::Control::Audio(audio))
                             {
                                 state.error = Some(format!("Could not change stream audio: {error:#}"));
+                            }
+                        }
+                        Some(command @ (Command::StreamResolution(_) | Command::StreamFps(_))) => {
+                            if let (Some(going), Some(sharing)) = (&mut share, &mut state.sharing)
+                                && sharing.phase == SharePhase::Live
+                            {
+                                let (resolution, fps) = match command {
+                                    Command::StreamResolution(resolution)
+                                        if resolution == crate::voice::Resolution::Source
+                                            || sharing.source_size.is_none_or(|(_, height)| resolution.bounds().1 <= height) =>
+                                    {
+                                        (resolution, state.quality.fps)
+                                    }
+                                    Command::StreamFps(fps) if StreamQuality::FRAME_RATES.contains(&fps) => {
+                                        (sharing.resolution, fps)
+                                    }
+                                    _ => continue,
+                                };
+                                if (resolution, fps) != (sharing.resolution, state.quality.fps) {
+                                    match going.worker.tell(&stream_worker::Control::Quality { resolution, fps }) {
+                                        Ok(()) => {
+                                            if matches!(command, Command::StreamResolution(_)) {
+                                                state.quality.resolution = resolution;
+                                            }
+                                            sharing.resolution = resolution;
+                                            state.quality.fps = fps;
+                                            Chosen::write(remembered, state);
+                                        }
+                                        Err(error) => state.error = Some(format!("Could not change stream quality: {error:#}")),
+                                    }
+                                }
                             }
                         }
                         Some(Command::GoLive { quality, effective_resolution }) => {
@@ -800,12 +840,13 @@ pub(crate) async fn call(
                                 let gain = crate::soundboard::gain(&discord_states.borrow());
                                 soundboard.play(discord, &hearing, &sound.id, sound.volume * gain);
                                 let (discord, channel, events) = (discord.clone(), channel.clone(), sound_events.clone());
-                                tokio::spawn(async move {
+                                sending_sounds.retain(|sent| !sent.is_finished());
+                                sending_sounds.push(tokio::spawn(async move {
                                     if let Err(error) = discord.send_sound(&channel, &sound).await {
                                         tracing::warn!(error = format!("{error:#}"), "Discord didn't play a soundboard sound");
                                         let _ = events.send(SoundEvent::Refused(format!("Discord didn't play {}: {error}", sound.name)));
                                     }
-                                });
+                                }));
                             }
                             continue;
                         }
@@ -864,6 +905,16 @@ pub(crate) async fn call(
                         Some(Report::Ready) => {
                             if let Some(sharing) = &state.sharing {
                                 sharing.frames.unlink();
+                            }
+                        }
+                        Some(Report::SourceTitle(title)) => {
+                            if let Some(sharing) = &mut state.sharing {
+                                sharing.source_title = Some(title.into());
+                            }
+                        }
+                        Some(Report::SourceSize { width, height }) => {
+                            if let Some(sharing) = &mut state.sharing {
+                                sharing.source_size = Some((width, height));
                             }
                         }
                         Some(Report::Sharing { .. }) => {
@@ -1016,6 +1067,8 @@ pub(crate) async fn call(
                             Report::AudioError(_)
                             | Report::GpuEncodingFallback { .. }
                             | Report::Sharing { .. }
+                            | Report::SourceSize { .. }
+                            | Report::SourceTitle(_)
                             | Report::Sending(_)
                             | Report::Preview { .. }
                             | Report::Opened { .. }
@@ -1093,7 +1146,7 @@ pub(crate) async fn call(
                     Live::VoiceChannel { guild: moved, channel: to } if moved == guild && to != channel => {
                         channel = to;
                         moved_to(state, &discord_states.borrow(), guild, &channel);
-                        snapshots.send_replace(state.clone());
+                        moved_here = true;
                         // Those connected in the last channel aren't in
                         // this one; the call's connection there says who is.
                         discord.heard_in_call(guild, &channel, &[]);
@@ -1174,6 +1227,14 @@ pub(crate) async fn call(
         Ok(())
     }
     .await;
+    // A sound sent just before leaving reaches the call first: Discord plays
+    // it only for someone still there, and ExitSounds awaits its request
+    // before it disconnects. Discord answers in a fraction of a second; one
+    // that doesn't is left behind.
+    let deadline = tokio::time::Instant::now() + SOUND_SEND_WAIT;
+    for sent in sending_sounds.drain(..) {
+        let _ = tokio::time::timeout_at(deadline, sent).await;
+    }
     if let Some(stopped) = share.take() {
         stopped.stop(discord, state);
     }
@@ -1195,6 +1256,9 @@ pub(crate) async fn call(
     discord.leave(guild);
     result
 }
+
+/// How long a leave waits for the soundboard sounds sent before it.
+const SOUND_SEND_WAIT: Duration = Duration::from_secs(3);
 
 /// How long connecting to the voice server a call moved to may take.
 const MOVE_TIMEOUT: Duration = Duration::from_secs(15);

@@ -77,6 +77,27 @@ fn a_thread_beside_shows_its_messages_and_writes_in_its_own_room() {
 }
 
 #[test]
+fn escape_with_everything_read_closes_the_thread_beside() {
+    let (mut app, _folder) = thread_beside();
+    assert!(app.aside.is_some());
+    let _ = app.update(crate::app::Message::Key(
+        keyboard::Key::Named(key::Named::Escape),
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(app.client.state().aside.is_none(), "as Discord's sidebar");
+}
+
+#[test]
+fn page_keys_scroll_the_thread_beside_not_the_channel() {
+    let (mut app, _folder) = thread_beside();
+    let _ = app.update(crate::app::Message::Key(
+        keyboard::Key::Named(key::Named::PageUp),
+        keyboard::Modifiers::empty(),
+    ));
+    assert_eq!(app.timeline.from_end, 0.0, "the channel stays");
+}
+
+#[test]
 fn closing_the_thread_beside_lets_go_of_its_rows() {
     let (mut app, _folder) = thread_beside();
     assert!(app.aside.is_some());
@@ -461,14 +482,17 @@ fn forum_post_open() -> (crate::app::App, tempfile::TempDir) {
             let forum = ready::server(&serde_json::json!({
                 "id": "10", "owner_id": "99", "properties": {"name": "Test"},
                 "roles": [{"id": "10", "name": "@everyone", "position": 0, "permissions": "0"}],
-                "channels": [{"id": "15", "type": 15, "name": "ideas", "position": 2}],
+                "channels": [{"id": "15", "type": 15, "name": "ideas", "position": 2,
+                    "available_tags": [{"id": "7", "name": "Suggestion"}]}],
                 "threads": [{"id": "45", "type": 11, "name": "Dark mode", "parent_id": "15",
+                             "owner_id": "1",
                              "guild_id": "10", "last_message_id": "45", "message_count": 1,
                              "thread_metadata": {"archived": false, "locked": false}}],
             }))
             .expect("the forum");
             server.text_channels.extend(forum.text_channels);
-            server.threads.extend(forum.threads);
+            std::sync::Arc::make_mut(&mut server.threads)
+                .extend(std::sync::Arc::unwrap_or_clone(forum.threads));
         },
     );
     app.client.dispatch(Action::Navigate(
@@ -487,6 +511,30 @@ fn forum_post_open() -> (crate::app::App, tempfile::TempDir) {
         })]);
     });
     (app, folder)
+}
+
+#[test]
+fn a_forum_posts_more_menu_opens_the_tag_editor() {
+    use yapfast_core::chat::{Command, DiscordCommand, ThreadEdit};
+    let (mut app, _folder) = forum_post_open();
+    let _ = crate::place_menus::open_thread_more(
+        &mut app,
+        "discord:10:45",
+        iced::Point::new(400.0, 60.0),
+    );
+    interact(&mut app, |ui| {
+        ui.click("Edit tags").expect("edit tags");
+    });
+    assert!(shows(&app, "Suggestion"));
+    interact(&mut app, |ui| {
+        ui.click("Suggestion").expect("select tag");
+        ui.click("Save").expect("save tags");
+    });
+    assert!(app.client.sent.iter().any(|command| matches!(
+        command,
+        Command::Discord(DiscordCommand::EditThread { room, edit: ThreadEdit::Tags(tags) })
+            if room == "discord:10:45" && tags == &["7"]
+    )));
 }
 
 #[test]
@@ -603,8 +651,9 @@ fn sidebar_connectors_curve_into_text_threads_and_forum_posts() {
         }))
         .expect("a forum and four threads");
         server.text_channels.extend(extra.text_channels);
-        server.threads.extend(extra.threads);
-        for thread in &mut server.threads {
+        std::sync::Arc::make_mut(&mut server.threads)
+            .extend(std::sync::Arc::unwrap_or_clone(extra.threads));
+        for thread in std::sync::Arc::make_mut(&mut server.threads) {
             thread.thread.as_mut().expect("thread details").joined = true;
         }
     });
@@ -760,13 +809,14 @@ fn a_forum_sorts_filters_by_tag_and_renders_gallery_layout() {
                 ],
             }))
             .expect("the forum and media channel");
-            for thread in &mut forum.threads {
+            for thread in std::sync::Arc::make_mut(&mut forum.threads) {
                 if let Some(meta) = thread.thread.as_deref_mut() {
                     meta.joined = false;
                 }
             }
             server.text_channels.extend(forum.text_channels);
-            server.threads.extend(forum.threads);
+            std::sync::Arc::make_mut(&mut server.threads)
+                .extend(std::sync::Arc::unwrap_or_clone(forum.threads));
         },
     );
     app.client.dispatch(Action::Navigate(

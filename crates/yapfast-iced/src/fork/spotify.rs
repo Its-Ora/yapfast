@@ -3,7 +3,7 @@
 //! itself (`yapfast_discord::spotify`); paused, Spotify shares nothing, so
 //! the player keeps the last song, paused, for a while. Its buttons go back,
 //! pause or play, and skip, through Spotify's Web API with the token Discord
-//! lends for the link (`yapfast_discord::spotify_control`); Spotify allows
+//! lends for the link (`yapfast_discord::spotify::Control`); Spotify allows
 //! that with Premium only.
 
 use std::time::{Duration, Instant};

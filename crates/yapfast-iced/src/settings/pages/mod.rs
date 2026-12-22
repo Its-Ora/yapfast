@@ -3,12 +3,14 @@
 //! Activity; and what their preferences do when changed.
 
 use iced::{
-    Alignment, Element, Length,
+    Alignment, Element, Length, Padding,
     widget::{column, container, row, text},
 };
 use yapfast_core::{
     application::Action,
+    i18n::Language,
     sounds::{Sound, SoundSet},
+    themes::media::SoundSlot,
 };
 
 use super::{Event, Key, Page, Settings};
@@ -35,7 +37,25 @@ pub use games::{block_game, open_detected_games_menu};
 mod language_time;
 mod messages;
 mod notifications;
+mod plugins;
 pub(super) mod profiles;
+mod streamer;
+#[cfg(all(test, feature = "plugins"))]
+pub use plugins::BringEvent;
+#[cfg(all(test, feature = "plugins"))]
+pub use plugins::DevTab;
+#[cfg(all(test, feature = "plugins"))]
+pub use plugins::MarketSort;
+pub use plugins::PluginEvent;
+pub(super) use plugins::PluginPage;
+#[cfg(feature = "plugins")]
+pub use plugins::Tab;
+#[cfg(feature = "plugins")]
+pub(in crate::settings) use plugins::plugin_dialog;
+#[cfg(feature = "plugins")]
+pub use plugins::{INSTALLED_SEARCH as PLUGIN_SEARCH, marketplace_pictures, searches_installed};
+#[cfg(feature = "plugins")]
+pub use plugins::{found_row, found_settings, reveal as reveal_setting};
 pub(super) mod sounds;
 mod window;
 pub use sounds::entrance_pictures;
@@ -52,6 +72,8 @@ const ANIMATES: [Animate; 4] = [
 /// the slider was let go, when it's kept).
 #[derive(Clone, Debug)]
 pub enum Pref {
+    /// None follows the system.
+    Language(Option<Language>),
     TimeFormat(Option<bool>),
     Seconds(bool),
     DateFormat(usize),
@@ -63,19 +85,31 @@ pub enum Pref {
     AnimateKind(AnimationKind, bool),
     ReducedMotion(bool),
     ScrollSpeed(usize),
+    /// Accessibility's Chat Message Display: Compact, or Default.
+    CompactDisplay(bool),
+    /// Space Between Message Groups, in pixels, as its slider moves;
+    /// none, the display's own again.
+    GroupSpacing(Option<u8>),
+    /// Messages' Show user avatars, in Compact.
+    CompactAvatars(bool),
     SyncReducedMotion(bool),
+    /// Accessibility's Smooth scrolling; none follows reduced motion.
+    SmoothScroll(Option<bool>),
     LinkPreviews(bool),
     CollapseLong(bool),
     PeekChannels(bool),
     ReactionDigits(bool),
     DmSearchSwitcher(bool),
     BoostGems(bool),
+    BoostGoal(bool),
+    PlainFolderIcons(bool),
     ShareTyping(bool),
     ReplyPing(bool),
     StripTracking(bool),
     Notifications(bool),
     NotificationText(bool),
     FlashTaskbar(bool),
+    SoundInCurrentChannel(bool),
     SoundSet(usize),
     SoundVolume(u32, bool),
     AdjustEach(bool),
@@ -83,6 +117,7 @@ pub enum Pref {
     GpuRendering(bool),
     GpuEncoding(bool),
     EnhancedLivePreview(bool),
+    HideShareCursor(bool),
     CloseToTray(bool),
     MultipleWindows(bool),
     LogLevel(yapfast_core::logging::LogLevel),
@@ -220,6 +255,15 @@ impl Settings {
     pub(in crate::settings) fn pref(&mut self, pref: Pref, cx: &mut Cx<'_>) {
         let prefs = &mut cx.layout.prefs;
         match pref {
+            Pref::Language(language) => {
+                let chosen = language.map(Language::code);
+                self.open = None;
+                prefs.interface_language = chosen.map(str::to_owned);
+                // Every text, and the order and words of dates and times.
+                prefs.apply_language();
+                cx.keep("interface_language", chosen);
+                cx.request(Request::Changed(Shown::Language));
+            }
             Pref::LogLevel(level) => {
                 self.open = None;
                 prefs.log_level = Some(level);
@@ -278,8 +322,41 @@ impl Settings {
                     cx.keep("scroll_speed", speed);
                 }
             }
+            // A display chosen takes its own spacing again, as Discord's
+            // client sets the spacing back to unset with it.
+            Pref::CompactDisplay(on) => {
+                let spaced = prefs.message_group_spacing.take().is_some();
+                if prefs.message_display_compact != on || spaced {
+                    prefs.message_display_compact = on;
+                    cx.keep("message_display_compact", on);
+                    if spaced {
+                        cx.keep("message_group_spacing", serde_json::Value::Null);
+                    }
+                    cx.request(Request::Changed(Shown::Rows));
+                }
+            }
+            Pref::GroupSpacing(px) => {
+                if px.is_none_or(|px| crate::layout::GROUP_SPACINGS.contains(&px))
+                    && prefs.group_spacing() != px
+                {
+                    prefs.message_group_spacing = px;
+                    cx.keep("message_group_spacing", px);
+                    cx.request(Request::Changed(Shown::Rows));
+                }
+            }
+            Pref::CompactAvatars(on) => {
+                prefs.display_compact_avatars = on;
+                cx.keep("display_compact_avatars", on);
+                cx.request(Request::Changed(Shown::Rows));
+            }
             Pref::ReducedMotion(on) => accessibility::choose_reduced_motion(cx, on),
             Pref::SyncReducedMotion(on) => accessibility::sync_reduced_motion(cx, on),
+            Pref::SmoothScroll(on) => {
+                // Chosen as reduced motion has it anyway, it follows that.
+                let follows = !cx.layout.reduced_motion();
+                cx.layout.smooth_scroll = on.filter(|on| *on != follows);
+                cx.keep("smooth_scroll", cx.layout.smooth_scroll);
+            }
             Pref::LinkPreviews(on) => {
                 prefs.link_previews = Some(on);
                 cx.keep("link_previews", on);
@@ -306,6 +383,16 @@ impl Settings {
                 prefs.boost_gems = Some(on);
                 cx.keep("boost_gems", on);
                 cx.request(Request::Changed(Shown::Roster));
+            }
+            Pref::BoostGoal(on) => {
+                prefs.boost_goal = Some(on);
+                cx.keep("boost_goal", on);
+                cx.request(Request::Changed(Shown::Sidebar));
+            }
+            Pref::PlainFolderIcons(on) => {
+                prefs.plain_folder_icons = on;
+                cx.keep("plain_folder_icons", on);
+                cx.request(Request::Changed(Shown::Sidebar));
             }
             Pref::ShareTyping(on) => {
                 prefs.share_typing = Some(on);
@@ -334,17 +421,29 @@ impl Settings {
                 prefs.flash_taskbar = Some(on);
                 cx.keep("flash_taskbar", on);
             }
+            Pref::SoundInCurrentChannel(on) => {
+                prefs.sound_in_current_channel = on;
+                cx.keep("sound_in_current_channel", on);
+            }
             Pref::SoundSet(index) => {
                 self.open = None;
-                let set = SoundSet::ALL[index.min(SoundSet::ALL.len() - 1)];
-                cx.layout.voice.sound_set = set;
-                cx.keep("sound_set", set);
-                yapfast_core::sounds::play(
-                    set,
-                    Sound::Join,
-                    cx.layout.voice.sound_gain(Sound::Join),
-                    cx.state().voice.speaker.as_deref(),
-                );
+                let voice = &mut cx.layout.voice;
+                // Discord's sounds come after the instruments, whose choice
+                // stays for when they're removed.
+                let set = SoundSet::ALL.get(index).copied();
+                voice.sound_set = set.unwrap_or(voice.sound_set);
+                voice.discord_sounds = set.is_none();
+                voice.apply_rings();
+                let (instrument, discords) = (voice.sound_set, voice.discord_sounds);
+                cx.keep("sound_set", instrument);
+                cx.keep("discord_sounds", discords);
+                let voice = &cx.layout.voice;
+                let gain = voice.sound_gain(Sound::Join);
+                let speaker = cx.state().voice.speaker.as_deref();
+                match voice.discords_file(SoundSlot::of_sound(Sound::Join)) {
+                    Some(file) => yapfast_core::sounds::play_file(file, gain, speaker),
+                    None => yapfast_core::sounds::play(instrument, Sound::Join, gain, speaker),
+                }
             }
             Pref::SoundVolume(value, done) => {
                 cx.layout.voice.sound_volume = Some(value.min(200) as u8);
@@ -362,10 +461,11 @@ impl Settings {
                     return;
                 };
                 let each = &mut cx.layout.voice.each_sound;
-                if value >= 100 {
+                // One that follows another keeps its own 100%.
+                if value >= 100 && sound.follows().is_none() {
                     each.remove(&sound);
                 } else {
-                    each.insert(sound, value as u8);
+                    each.insert(sound, value.min(100) as u8);
                 }
                 if done {
                     cx.keep("each_sound", &cx.layout.voice.each_sound);
@@ -385,6 +485,11 @@ impl Settings {
                 cx.layout.voice.enhanced_live_preview = on;
                 yapfast_core::stream_worker::set_enhanced_preview(on);
                 cx.keep("enhanced_live_preview", on);
+            }
+            Pref::HideShareCursor(on) => {
+                cx.layout.voice.hide_share_cursor = on;
+                yapfast_core::stream_worker::set_hide_cursor(on);
+                cx.keep("hide_share_cursor", on);
             }
             Pref::CloseToTray(on) => {
                 prefs.close_to_tray = Some(on);
@@ -578,6 +683,43 @@ impl<'a> Page<'a> {
             if twelve { " PM" } else { "" }
         );
         let edge = theme.line;
+        let framed = move |inside: Element<'a, Message>| -> Element<'a, Message> {
+            container(inside)
+                .padding(16)
+                .width(Length::Fill)
+                .style(move |_| iced::widget::container::Style {
+                    border: crate::style::edge(edge, 8.0),
+                    ..Default::default()
+                })
+                .into()
+        };
+        // In Compact, as its messages: the time, the avatar if shown, the
+        // name, then the words on its line, the rest under the text column.
+        if prefs.message_display_compact {
+            let mut lines = lines.into_iter();
+            let mut first = row![
+                text(clock)
+                    .size(size * 0.6875)
+                    .color(theme.muted)
+                    .wrapping(iced::widget::text::Wrapping::None)
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            if prefs.display_compact_avatars {
+                first =
+                    first.push(
+                        self.cx
+                            .avatar(None, "Sam", size.round(), size.round() / 2.0, 1.0),
+                    );
+            }
+            first = first
+                .push(text("Sam").size(size).font(BOLD).color(theme.text))
+                .push(lines.next());
+            let rest = column(lines)
+                .spacing(3)
+                .padding(Padding::ZERO.left(crate::message::COMPACT_INDENT));
+            return framed(column![first, rest].spacing(3).into());
+        }
         let name = row![
             text("Sam").size(size).font(BOLD).color(theme.text),
             text(clock).size(size - 3.0).color(theme.muted)
@@ -603,7 +745,7 @@ impl<'a> Page<'a> {
     }
 
     /// A setting's row with a switch that flips a preference.
-    fn flip(self, key: Key, on: bool, make: fn(bool) -> Pref) -> Element<'a, Message> {
+    pub(super) fn flip(self, key: Key, on: bool, make: fn(bool) -> Pref) -> Element<'a, Message> {
         self.switch(key, on, Some(pref(make(!on))))
             .view(self.cx.look)
     }

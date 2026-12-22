@@ -353,6 +353,15 @@ pub fn field_style(
     ground: Color,
     enabled: bool,
 ) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style + use<> {
+    field_style_with_border(theme, ground, enabled, None)
+}
+
+pub(crate) fn field_style_with_border(
+    theme: &Theme,
+    ground: Color,
+    enabled: bool,
+    outline: Option<Color>,
+) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style + use<> {
     let (ink, hint, faint, accent, selection) = (
         theme.text,
         theme.token_colour("placeholder", theme.muted),
@@ -361,17 +370,23 @@ pub fn field_style(
         theme.token_colour("selection", theme.selection),
     );
     let radius = theme.surface_radius("field", 6.0);
-    let idle = theme.surface_border("field", 6.0, 0.0, Color::TRANSPARENT);
+    let focus_ink = Color { a: 0.8, ..accent };
+    let idle = theme.surface_border(
+        "field",
+        6.0,
+        f32::from(outline.is_some()),
+        outline.unwrap_or(focus_ink),
+    );
     move |_, status| text_input::Style {
         background: ground.into(),
-        border: Border {
-            color: Color { a: 0.8, ..accent },
-            width: if matches!(status, text_input::Status::Focused { .. }) {
-                1.0
-            } else {
-                idle.width
-            },
-            radius: radius.into(),
+        border: if matches!(status, text_input::Status::Focused { .. }) {
+            Border {
+                color: focus_ink,
+                width: 1.0,
+                radius: radius.into(),
+            }
+        } else {
+            idle
         },
         icon: ink,
         placeholder: if enabled { hint } else { faint },
@@ -791,8 +806,13 @@ pub enum Check {
     None,
     Current,
     Box(bool),
+    /// One of a group of choices, shown at the end of the row.
+    Radio(bool),
     /// It opens a submenu: a chevron at its end.
     Submenu,
+    /// It folds rows open under itself, in the same menu: a chevron that
+    /// points down while they're shut and up while they show.
+    Fold(bool),
     /// Its submenu folds down under it, inside the menu: the chevron at its
     /// end turned this many hundredths of the way from right to down.
     Folds(u8),
@@ -874,7 +894,10 @@ impl crate::look::Look<'_> {
             51.0
         } else if iconic {
             36.0
-        } else if matches!(item.check, Check::Submenu | Check::Folds(_)) {
+        } else if matches!(
+            item.check,
+            Check::Submenu | Check::Fold(_) | Check::Folds(_)
+        ) {
             34.0
         } else {
             ITEM
@@ -993,8 +1016,34 @@ impl crate::look::Look<'_> {
         if let Check::Box(ticked) = item.check {
             face = face.push(self.checkbox(ticked, lit));
         }
+        if let Check::Radio(selected) = item.check {
+            let ink = if selected { theme.accent } else { theme.muted };
+            let dot = container(Space::new().width(6).height(6)).style(move |_| container::Style {
+                background: selected.then(|| ink.into()),
+                border: Border::default().rounded(3),
+                ..Default::default()
+            });
+            face = face.push(container(dot).center_x(16).center_y(16).style(move |_| {
+                container::Style {
+                    border: Border {
+                        color: ink,
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                }
+            }));
+        }
         if item.check == Check::Submenu {
             face = face.push(self.glyph(Icon::ChevronRight, SUBMENU_ARROW, theme.text));
+        }
+        if let Check::Fold(open) = item.check {
+            let chevron = if open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            };
+            face = face.push(self.glyph(chevron, SUBMENU_ARROW, theme.text));
         }
         if let Check::Folds(turned) = item.check {
             let turned = f32::from(turned.min(100)) / 100.0 * 90.0;
@@ -1403,7 +1452,7 @@ pub fn live_pill_in<'a, M: Clone + 'a>(
         (theme.danger, theme.danger_hover, theme.on_danger)
     };
     let face = container(
-        text("LIVE")
+        text(crate::words::say("LIVE"))
             .size(10)
             .font(theme.font("small", BOLD))
             .color(ink),
@@ -1462,7 +1511,7 @@ pub struct Slider<'a, M> {
     on_release: Option<M>,
     step: u32,
     shown: Option<String>,
-    mark: bool,
+    mark: Option<u32>,
     marks: Vec<(u32, String)>,
     inline: bool,
 }
@@ -1482,7 +1531,7 @@ pub fn slider<'a, M: Clone + 'a>(
         on_release: None,
         step: 5,
         shown: None,
-        mark: maximum > 100,
+        mark: (maximum > 100).then_some(100),
         marks: Vec::new(),
         inline: false,
     }
@@ -1509,7 +1558,13 @@ impl<'a, M: Clone + 'a> Slider<'a, M> {
 
     /// Whether 100% is marked and snapped to; past 100% unless set.
     pub fn mark(mut self, mark: bool) -> Self {
-        self.mark = mark;
+        self.mark = mark.then_some(100);
+        self
+    }
+
+    /// Mark and snap to this track position instead of 100.
+    pub fn mark_at(mut self, position: u32) -> Self {
+        self.mark = Some(position);
         self
     }
 
@@ -1517,7 +1572,7 @@ impl<'a, M: Clone + 'a> Slider<'a, M> {
     /// under it; a drag goes to the nearest. 100% is no longer marked.
     pub fn marks(mut self, marks: Vec<(u32, String)>) -> Self {
         self.marks = marks;
-        self.mark = false;
+        self.mark = None;
         self
     }
 
@@ -1553,8 +1608,10 @@ impl<'a, M: Clone + 'a> Slider<'a, M> {
         let track = iced::widget::slider(0..=maximum, value, move |value| {
             let value = if let Some(&stop) = stops.iter().min_by_key(|stop| stop.abs_diff(value)) {
                 stop
-            } else if mark && value.abs_diff(100) <= 4 {
-                100
+            } else if let Some(at) = mark
+                && value.abs_diff(at) <= 4
+            {
+                at
             } else {
                 value
             };
@@ -1584,7 +1641,7 @@ impl<'a, M: Clone + 'a> Slider<'a, M> {
         let across =
             move |width: f32, at: u32| 7.0 + (width - 14.0) * at as f32 / maximum.max(1) as f32;
         let ticks: Vec<u32> = if marks.is_empty() {
-            if mark { vec![100] } else { Vec::new() }
+            mark.into_iter().collect()
         } else {
             marks.iter().map(|(at, _)| *at).collect()
         };

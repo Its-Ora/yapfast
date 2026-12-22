@@ -84,12 +84,12 @@ const STILL_DROPPING: u32 = 500;
 /// The most SSRCs whose audio is dropped that a call keeps count of.
 const MAX_DROPPED: usize = 64;
 /// Recovery attempts before a call ends.
-const RETRIES: u32 = 3;
+pub(crate) const RETRIES: u32 = 3;
 /// How long a connection holds before its drop no longer counts with
 /// those before.
-const STEADY: Duration = Duration::from_secs(60);
+pub(crate) const STEADY: Duration = Duration::from_secs(60);
 /// How much longer each recovery attempt after the first waits.
-const RECOVERY_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const RECOVERY_WAIT: Duration = Duration::from_secs(1);
 /// How often the call's audio is summed up in the log, at debug level.
 const DIAGNOSE_EVERY: Duration = Duration::from_secs(5);
 /// Ticks' lateness is counted in steps of this many microseconds, up to
@@ -331,14 +331,14 @@ fn take_frame(buffer: &mut VecDeque<f32>, pcm: &mut [f32]) -> bool {
 }
 
 /// The voice gateway's close code, when it closed with one.
-fn closed(error: &anyhow::Error) -> Option<u16> {
+pub(crate) fn closed(error: &anyhow::Error) -> Option<u16> {
     error
         .downcast_ref::<Closed>()
         .and_then(|closed| closed.code)
 }
 
 /// A kick, a terminal close or a rate limit ends recovery on this assignment.
-fn stops_recovery(error: &anyhow::Error) -> bool {
+pub(crate) fn stops_recovery(error: &anyhow::Error) -> bool {
     matches!(closed(error), Some(4004 | 4014 | 4021 | 4022))
         || matches!(websocket_error(error), Some(WebSocketError::Http(response)) if response.status().as_u16() == 429)
 }
@@ -350,9 +350,14 @@ fn websocket_error(error: &anyhow::Error) -> Option<&WebSocketError> {
 }
 
 /// A new handshake is worth another try after a transport failure or a crash.
-fn retryable_open(error: &anyhow::Error) -> bool {
+pub(crate) fn retryable_open(error: &anyhow::Error) -> bool {
     fn network(error: &io::Error) -> bool {
         use io::ErrorKind::*;
+        // Winsock does not map WSAHOST_NOT_FOUND to an ErrorKind we retry.
+        // DNS can briefly fail while the network comes back.
+        if cfg!(windows) && error.raw_os_error() == Some(11001) {
+            return true;
+        }
         matches!(
             error.kind(),
             ConnectionRefused
@@ -707,7 +712,7 @@ impl Media {
                     _ = keepalive.tick() => {
                         let mut packet = [0u8; 8];
                         packet[..4].copy_from_slice(&connection.ssrc.to_be_bytes());
-                        connection.udp.send(&packet).await?;
+                        connection.send_call_packet(&packet).await?;
                     }
                     message = receive(&mut connection.ws, &mut connection.seq) => {
                         let handled = connection.handle(message?).await?;
@@ -971,7 +976,7 @@ impl Media {
         *sequence = sequence.wrapping_add(1);
         let clear = rtp::rtp_clear_len(out).unwrap_or(out.len());
         connection.transport.seal(out, clear)?;
-        connection.udp.send(out).await?;
+        connection.send_call_packet(out).await?;
         Ok(())
     }
 
@@ -1407,6 +1412,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn voice_recovery_retries_after_a_winsock_dns_error() {
+        let dns_error = io::Error::from_raw_os_error(11001);
+        let error = anyhow::Error::new(Box::new(WebSocketError::Io(dns_error)))
+            .context("couldn't reach the voice server");
+
+        assert!(retryable_open(&error));
+    }
 
     #[test]
     fn a_tick_takes_only_a_whole_frame_of_the_microphone() {

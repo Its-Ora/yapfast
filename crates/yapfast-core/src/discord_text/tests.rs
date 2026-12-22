@@ -113,6 +113,7 @@ fn live_events_echoes_and_failed_sends() {
         animated: false,
         me: true,
         added: true,
+        user: String::new(),
     }));
     let edited = Message {
         content: "changed".into(),
@@ -362,6 +363,7 @@ fn changes_render_again_only_the_messages_they_change() {
         animated: false,
         me: false,
         added: true,
+        user: String::new(),
     });
     assert_eq!(kept(&open), [3, 7, 9]);
     show(&mut open);
@@ -414,6 +416,7 @@ fn animated_custom_emoji_reactions_keep_animated_url_without_appearing_in_text()
         animated: true,
         me: false,
         added: true,
+        user: "2".into(),
     }));
     let live_emojis = super::render::custom_emoji(&open.shown.messages[&6]);
     assert_eq!(live_emojis.len(), 1);
@@ -443,7 +446,7 @@ fn votes_count_live_and_last_through_an_update_without_them() {
         ..Default::default()
     };
     let asked = |poll| Message {
-        poll: Some(poll),
+        poll: Some(Box::new(poll)),
         ..message("5", None)
     };
     let votes = |open: &OpenChannel| -> Vec<(usize, bool)> {
@@ -488,7 +491,9 @@ fn a_reply_keeps_its_original_through_an_update_that_leaves_it_out() {
         id: "4".into(),
         author_id: "2".into(),
         author: "ann".into(),
+        webhook: None,
         content: "lunch?".into(),
+        has_image: true,
     };
     let mut open = OpenChannel::new("discord:10:11").unwrap();
     open.loaded(Load::Latest, shown(vec![reply(original.clone(), "a gif")]));
@@ -537,7 +542,9 @@ fn a_reply_on_screen_looks_its_original_up_once() {
         id: "1".into(),
         author_id: "2".into(),
         author: "ann".into(),
+        webhook: None,
         content: "lunch?".into(),
+        has_image: false,
     };
     open.original("1", Ok(Some(original.clone())));
     assert_eq!(shows(&open, 6), Some(original.clone()));
@@ -1020,6 +1027,46 @@ async fn fake_discord() -> Discord {
     discord
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs testing/fake_discord.ts and YAPFAST_DISCORD_TEST_SERVER"]
+async fn one_webhook_can_post_as_different_people() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let discord = fake_discord().await;
+    let server = yapfast_discord::client::test_server().unwrap();
+    let address = server.trim_start_matches("http://").trim_end_matches('/');
+    let mut control = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /_control/webhook HTTP/1.1\r\nHost: {address}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    control.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    control.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.contains("200 OK"), "{answer}");
+
+    let page = discord
+        .history(FAKE_GUILD, FAKE_GENERAL, yapfast_discord::api::Span::Latest)
+        .await
+        .unwrap();
+    let mut open = OpenChannel::new(&discord::room_id(FAKE_GUILD, FAKE_GENERAL)).unwrap();
+    open.loaded(Load::Latest, page);
+    let (done, _) = tokio::sync::mpsc::unbounded_channel();
+    let rows = open.publish(&discord, &done);
+    let [.., robin, sam, again, reply] = rows.as_slice() else {
+        panic!("missing webhook posts");
+    };
+    assert_eq!(robin.sender, sam.sender);
+    assert_eq!(robin.author, "Robin");
+    assert_eq!(sam.author, "Sam");
+    assert!(robin.avatar.as_deref().unwrap().contains("/robin.png"));
+    assert!(sam.avatar.as_deref().unwrap().contains("/sam.png"));
+    assert_eq!(again.avatar, sam.avatar);
+    let quote = reply.reply.as_ref().unwrap();
+    assert_eq!(quote.author, robin.author);
+    assert_eq!(quote.avatar, robin.avatar);
+}
+
 /// Applies finished work until `found` picks an event it led to.
 async fn until<T>(
     discord: &Discord,
@@ -1254,7 +1301,7 @@ async fn a_thread_beside_the_open_channel_loads_its_page_and_owns_its_video() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut chat = Chat::start().unwrap().expect("the fake's account");
+    let mut chat = Chat::start(None).unwrap().expect("the fake's account");
     let mut snapshots = chat.discord.snapshots();
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -1271,7 +1318,7 @@ async fn a_thread_beside_the_open_channel_loads_its_page_and_owns_its_video() {
         .borrow()
         .servers
         .iter()
-        .flat_map(|server| &server.threads)
+        .flat_map(|server| server.threads.iter())
         .find(|thread| thread.name == "Plans")
         .map(|thread| (discord::room_id(FAKE_GUILD, &thread.id), thread.id.clone()))
         .expect("the fake's Plans thread");
@@ -1513,7 +1560,7 @@ async fn a_file_marked_as_a_spoiler_arrives_as_one() {
     )
     .await;
     let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("plot.txt");
+    let path = folder.path().join("scratch-file");
     std::fs::write(&path, "the butler did it").unwrap();
     command(
         Command::Send {
@@ -1522,6 +1569,7 @@ async fn a_file_marked_as_a_spoiler_arrives_as_one() {
             reply: None,
             options: Default::default(),
             files: vec![OutgoingFile {
+                name: "plot.txt".into(),
                 path,
                 spoiler: true,
             }],
@@ -1613,10 +1661,7 @@ async fn a_sent_picture_has_a_link_and_downloads_to_copy() {
             body: String::new(),
             reply: None,
             options: Default::default(),
-            files: vec![OutgoingFile {
-                path,
-                spoiler: false,
-            }],
+            files: vec![OutgoingFile::from(path)],
         },
         Ok(&discord),
         &mut channels,
@@ -2435,7 +2480,7 @@ async fn an_apps_answer_says_who_used_which_command() {
         .find(|server| server.id == FAKE_GUILD)
         .map(|server| &*server.server);
     let answer = |interaction: Interaction| Message {
-        interaction: Some(interaction),
+        interaction: Some(Box::new(interaction)),
         ..message("9", None)
     };
     // Names come from the server, not the interaction's own copy.

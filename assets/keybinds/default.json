@@ -1,5 +1,6 @@
 {
   "bindings": [
+    { "modifiers": "none", "key": "f11", "action": "fullscreen" },
     { "modifiers": "ctrl", "key": "/", "action": "help" },
     { "modifiers": "ctrl_shift", "key": "/", "action": "help" },
     { "modifiers": "ctrl", "key": "'", "action": "start_call" },
@@ -59,6 +60,9 @@
         ["Toggle emoji picker", "Ctrl + E"],
         ["Toggle GIF picker", "Ctrl + G"],
         ["Toggle sticker picker", "Ctrl + S"],
+        ["Mark channel as read", "Esc or Shift + Page Down"],
+        ["Scroll chat up or down", "Page Up / Page Down"],
+        ["Jump to oldest unread message", "Shift + Page Up"],
         ["Focus text area", "Type anywhere"],
         ["Upload a file", "Ctrl + Shift + U"],
         ["Copy channel link", "Ctrl + Shift + L"]
@@ -75,7 +79,10 @@
     },
     {
       "heading": "Miscellaneous",
-      "shortcuts": [["Search", "Ctrl + F"]]
+      "shortcuts": [
+        ["Search", "Ctrl + F"],
+        ["Toggle fullscreen", "F11"]
+      ]
     }
   ]
 }

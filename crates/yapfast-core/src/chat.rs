@@ -155,6 +155,8 @@ pub struct ChatRoom {
     pub people: Vec<VoicePerson>,
     /// Whom a Discord DM call here is ringing, other than this account.
     pub ringing: Vec<VoicePerson>,
+    /// Everyone else in a Discord group DM, by user id.
+    pub recipients: Vec<String>,
     /// The region of the ongoing Discord DM call.
     pub call_region: Option<Arc<str>>,
     /// A Discord DM call here is ringing this account.
@@ -459,13 +461,30 @@ impl Refusal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutgoingFile {
     pub path: PathBuf,
+    /// The public name, which can differ from the local scratch filename.
+    pub name: String,
     /// Marked as a spoiler, which only Discord keeps.
     pub spoiler: bool,
+}
+
+impl From<&Staged> for OutgoingFile {
+    fn from(file: &Staged) -> Self {
+        Self {
+            path: file.path.clone(),
+            name: file.name.clone(),
+            spoiler: file.spoiler,
+        }
+    }
 }
 
 impl From<PathBuf> for OutgoingFile {
     fn from(path: PathBuf) -> Self {
         Self {
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             path,
             spoiler: false,
         }
@@ -720,6 +739,10 @@ pub enum Permission {
     UseExternalEmojis,
     /// Sending another server's stickers here.
     UseExternalStickers,
+    /// Links sent here show their previews.
+    EmbedLinks,
+    /// Files may go with a message here.
+    AttachFiles,
     /// Create scheduled events, as Discord's client asks before showing its
     /// Events row: managing them all isn't enough on its own.
     CreateEvents,
@@ -801,6 +824,14 @@ pub enum NotificationChange {
     HideMuted(bool),
     SuppressEveryone(bool),
     SuppressRoles(bool),
+}
+
+/// A change to a Discord thread's shared metadata.
+#[derive(Clone, Debug)]
+pub enum ThreadEdit {
+    Name(String),
+    Tags(Vec<String>),
+    Archived(bool),
 }
 
 /// What a Discord channel is: a text or voice channel, or a category.
@@ -1235,6 +1266,9 @@ pub struct ProfileFriend {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileRole {
+    /// Its id, which a plugin's role menu row names; the name where roles
+    /// have no ids.
+    pub id: String,
     pub name: String,
     /// Its RGB colour, for a coloured Discord role.
     pub color: Option<u32>,
@@ -1393,6 +1427,8 @@ pub struct Reply {
     /// [`DiscordCommand::Pictures`].
     pub avatar: Option<String>,
     pub body: String,
+    /// The original includes an image attachment, with or without a caption.
+    pub has_image: bool,
     /// The Discord custom emoji in `body`, which show as pictures once their
     /// pictures arrive.
     pub emoji: Vec<CustomEmoji>,
@@ -1744,7 +1780,45 @@ pub struct Picture {
 /// ([`set_pixel_buffers`]), they're made in one, in its format, which it shows
 /// without a copy; until then, and without a UI, they're a plain vector of
 /// straight RGBA. Anything leaving Yapfast takes [`Pixels::straight_rgba`].
-pub struct Pixels(Box<dyn PixelBuffer>);
+pub struct Pixels(Storage);
+
+enum Storage {
+    Ready(Box<dyn PixelBuffer>),
+    #[cfg(feature = "discord")]
+    Icon(Box<Icon>),
+}
+
+/// A small icon usually needs just one fitted copy in the window. Give
+/// its first fit the decoded pixels. A second size, a profile colour or
+/// a full-size view promotes it to a permanent full-size buffer instead.
+#[cfg(feature = "discord")]
+struct Icon {
+    source: std::sync::Mutex<IconSource>,
+    full: std::sync::OnceLock<Pixels>,
+}
+
+#[cfg(feature = "discord")]
+struct IconSource {
+    first: Option<Pixels>,
+    png: Box<[u8]>,
+}
+
+#[cfg(feature = "discord")]
+impl Icon {
+    fn full(&self) -> &Pixels {
+        self.full.get_or_init(|| {
+            let mut source = self.source.lock().unwrap();
+            let png = std::mem::take(&mut source.png);
+            source.first.take().unwrap_or_else(|| {
+                // The very same immutable, size-checked 128 px PNG already
+                // decoded on the worker. No disk or network access here.
+                decode_picture(&png, ICON_SIDE, ICON_SIDE)
+                    .expect("previously decoded icon")
+                    .rgba
+            })
+        })
+    }
+}
 
 /// Memory a picture's pixels live in.
 pub trait PixelBuffer: std::any::Any + Send + Sync {
@@ -1763,7 +1837,7 @@ impl PixelBuffer for Vec<u8> {
 }
 
 /// Makes a buffer for a `width` by `height` picture holding `rgba`.
-pub type MakePixels = fn(u32, u32, &[u8]) -> Box<dyn PixelBuffer>;
+pub type MakePixels = fn(u32, u32, Vec<u8>) -> Box<dyn PixelBuffer>;
 
 static MAKE_PIXELS: std::sync::OnceLock<MakePixels> = std::sync::OnceLock::new();
 
@@ -1774,27 +1848,44 @@ pub fn set_pixel_buffers(make: MakePixels) {
 
 impl Pixels {
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
-        match MAKE_PIXELS.get() {
-            Some(make) => Self(make(width, height, &rgba)),
-            None => Self(Box::new(rgba)),
+        Self(Storage::Ready(match MAKE_PIXELS.get() {
+            Some(make) => make(width, height, rgba),
+            None => Box::new(rgba),
+        }))
+    }
+
+    fn inner(&self) -> &dyn PixelBuffer {
+        match &self.0 {
+            Storage::Ready(pixels) => pixels.as_ref(),
+            #[cfg(feature = "discord")]
+            Storage::Icon(icon) => icon.full().inner(),
         }
+    }
+
+    /// The decoded source of a scaled copy. Call only on a cache miss.
+    pub fn take_for_fit(&self) -> Option<Self> {
+        #[cfg(feature = "discord")]
+        if let Storage::Icon(icon) = &self.0 {
+            return icon.source.lock().unwrap().first.take();
+        }
+        None
     }
 
     /// The buffer the pixels are in, when it's a `T`.
     pub fn buffer<T: PixelBuffer>(&self) -> Option<&T> {
-        (self.0.as_ref() as &dyn std::any::Any).downcast_ref()
+        (self.inner() as &dyn std::any::Any).downcast_ref()
     }
 
     /// A copy as straight RGBA, as files, the clipboard and notifications
     /// take pictures: the UI's own buffers may keep another byte order.
     pub fn straight_rgba(&self) -> Vec<u8> {
-        self.0.straight_rgba()
+        self.inner().straight_rgba()
     }
 }
 
 impl Default for Pixels {
     fn default() -> Self {
-        Self(Box::new(Vec::new()))
+        Self(Storage::Ready(Box::new(Vec::new())))
     }
 }
 
@@ -1802,7 +1893,7 @@ impl std::ops::Deref for Pixels {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.0.bytes()
+        self.inner().bytes()
     }
 }
 
@@ -2177,6 +2268,11 @@ pub struct Card {
     /// The RGB colour of a container's accent bar.
     pub color: Option<u32>,
     pub rows: Vec<CardRow>,
+    /// Came from a `type: "components"` link-preview embed rather than top-level
+    /// message components.
+    pub from_embed: bool,
+    /// The link was inside a spoiler, which covers the entire card.
+    pub spoiler: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2280,7 +2376,7 @@ pub struct ChatMessage {
     pub interaction: Option<String>,
     /// The command whose answer it is, which shows above it as Discord's
     /// "{user} used /{name}", when it doesn't quote a message instead.
-    pub used: Option<UsedCommand>,
+    pub used: Option<Box<UsedCommand>>,
     pub flags: u64,
     pub author: String,
     /// The author's Matrix user ID, which tells apart people sharing a display name.
@@ -2301,6 +2397,8 @@ pub struct ChatMessage {
     pub color_end: Option<(u32, Option<u32>)>,
     /// The author is a Discord bot or webhook.
     pub bot: bool,
+    /// A Discord webhook sent it: the author is the name it gave.
+    pub webhook: bool,
     /// The server tag the author wears by their name, on Discord.
     pub tag: Option<ServerTag>,
     /// Forwarded on Discord: its body, files and embeds are the original's.
@@ -2317,6 +2415,14 @@ pub struct ChatMessage {
     /// None for anyone else; it may have ended since.
     pub author_timed_out_until: Option<u64>,
     pub body: String,
+    /// The link Discord leaves out of the text when it's all the text there
+    /// is (an image linked on its own, whose picture shows instead): `body`
+    /// is empty then, and this is what Discord holds.
+    pub left_out: String,
+    /// Each picture linked on its own, by its place in `attachments`, with
+    /// the link it came from: what a plugin names to hide one, or show it as
+    /// a sticker.
+    pub linked: Vec<(usize, String)>,
     /// The body is Markdown source whose sender also sent formatting.
     pub formatted: bool,
     pub time: String,
@@ -2367,7 +2473,7 @@ pub struct ChatMessage {
     /// everyone in the channel: [`Command::SuppressEmbeds`].
     pub can_suppress_embeds: bool,
     /// The Discord thread it started, or that it tells of.
-    pub thread: Option<ThreadLink>,
+    pub thread: Option<Box<ThreadLink>>,
     /// The Discord poll it asks.
     pub poll: Option<Poll>,
     /// A Discord voice message's recording, its first attachment, which
@@ -2487,6 +2593,32 @@ impl ChatMessage {
     }
 }
 
+/// Whether `message` continues the group of the one `before` it, as
+/// Discord groups them: the same person within seven minutes (timestamps
+/// are seconds), not replying or answering a command, and no notice.
+/// A webhook can speak for several people under one sender ID.
+pub fn continues_group(before: &ChatMessage, message: &ChatMessage) -> bool {
+    if before.notice.is_some() || message.notice.is_some() {
+        return false;
+    }
+    fn sender(message: &ChatMessage) -> &str {
+        if message.sender.is_empty() {
+            &message.author
+        } else {
+            &message.sender
+        }
+    }
+    if before.webhook != message.webhook
+        || (message.webhook && (before.author != message.author || before.avatar != message.avatar))
+    {
+        return false;
+    }
+    let close = before.timestamp == 0
+        || message.timestamp == 0
+        || message.timestamp.abs_diff(before.timestamp) <= 7 * 60;
+    message.reply.is_none() && message.used.is_none() && sender(before) == sender(message) && close
+}
+
 /// Where a timeline's new messages start: the index of the first after
 /// `seen`, the message last read when it opened or its newest then. A
 /// Discord message is after it by its snowflake, which holds even when
@@ -2539,6 +2671,8 @@ pub enum Direction {
 
 pub enum Start {
     Restore,
+    #[cfg(feature = "discord")]
+    Discord(crate::discord_link::Connection),
     Login {
         homeserver: String,
         username: String,
@@ -3282,6 +3416,89 @@ pub struct CommandRun {
     pub files: Vec<PathBuf>,
 }
 
+/// What a plugin asks of the linked Discord account that is answered later,
+/// once Discord or Spotify has: [`Event::PluginAnswered`] carries the answer
+/// back under the plugin's own call.
+#[cfg(feature = "plugins")]
+#[derive(Clone, Debug)]
+pub enum PluginAsk {
+    /// Round 14b's calls Discord answers (`discord_text/plugin_more.rs`).
+    More(crate::plugins::bridge::more_calls::MoreCall),
+    /// `activity.set` and `activity.clear`.
+    Activity(Option<Box<yapfast_plugin_api::account::ActivitySet>>),
+    /// `profile.set`'s bio and pronouns; the custom status goes the way a
+    /// person's does.
+    Profile {
+        bio: Option<String>,
+        pronouns: Option<String>,
+    },
+    /// `messages.search`.
+    Search(yapfast_plugin_api::account::SearchRequest),
+    /// `account.sessions`.
+    Sessions,
+    /// `relationships.affinities`.
+    Affinities(yapfast_plugin_api::account::AffinitiesRequest),
+    /// `messages.get` and `messages.history` of a conversation the window
+    /// doesn't hold.
+    Messages {
+        room: String,
+        message: Option<String>,
+        before: Option<String>,
+        /// A page from after this message, going forward in time.
+        after: Option<String>,
+        limit: Option<usize>,
+    },
+    /// `servers.details`.
+    ServerDetails { server: String },
+    /// `servers.list`.
+    Servers,
+    /// `people.profile`, with what the open member list says they do.
+    PersonProfile {
+        person: String,
+        server: Option<String>,
+        activities: Activities,
+    },
+    /// `people.friends`, or `people.blocked`.
+    Relations { blocked: bool },
+    /// `gifs.favourites`.
+    FavouriteGifs,
+    /// `media.get` for a file the picture store doesn't hold.
+    Media { url: String },
+    /// `people.badges`.
+    Badges {
+        person: String,
+        server: Option<String>,
+    },
+    /// `messages.voice`: a recording sent as a voice message.
+    Voice {
+        room: String,
+        path: std::path::PathBuf,
+        duration_ms: u64,
+        waveform: String,
+    },
+    /// The `spotify.*` calls.
+    Spotify(yapfast_plugin_api::account::SpotifyAction),
+    /// `discord.invite`, by the invite's code.
+    Invite { code: String },
+    /// `discord.moderate`, checked: the server's and the member's Discord ids.
+    Moderate(yapfast_plugin_api::call::Moderate),
+    /// `servers.arrange`, checked: each entry a folder (its Discord id, name
+    /// and colour) or one server, by its Discord id.
+    Arrange(Vec<ArrangedEntry>),
+}
+
+/// One place of the server list `servers.arrange` writes: a folder by its
+/// Discord id (empty for a server on its own), its name and colour, and its
+/// servers' Discord ids.
+#[cfg(feature = "plugins")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArrangedEntry {
+    pub folder: String,
+    pub name: Option<String>,
+    pub color: Option<u32>,
+    pub servers: Vec<String>,
+}
+
 /// Commands only the linked Discord account carries out.
 #[derive(Clone)]
 pub enum DiscordCommand {
@@ -3292,6 +3509,29 @@ pub enum DiscordCommand {
         room: String,
         first: usize,
         last: usize,
+    },
+    /// A command a plugin's call made: carried out as any other, its HTTP
+    /// requests made for the plugin, so how they meet Discord's rate limits
+    /// comes back as [`Event::PluginRate`].
+    #[cfg(feature = "plugins")]
+    ForPlugin {
+        plugin: String,
+        command: Box<Command>,
+    },
+    /// The activities [`Event::PluginPresence`] asked about, as the plugins
+    /// left them, or `None` for them as they were.
+    #[cfg(feature = "plugins")]
+    PluginPresence {
+        id: u64,
+        activities: Option<serde_json::Value>,
+    },
+    /// Something a plugin asked that Discord or Spotify answers; see
+    /// [`PluginAsk`].
+    #[cfg(feature = "plugins")]
+    PluginAsk {
+        plugin: String,
+        call: u64,
+        ask: Box<PluginAsk>,
     },
     /// Fetches the Activity panel's feed; [`Event::ActivityFeed`] follows,
     /// and [`Event::ActivityFeedDue`] when it's time to ask again.
@@ -3378,6 +3618,7 @@ pub enum DiscordCommand {
         width: u32,
         height: u32,
         favorite: bool,
+        cancelled: tokio::sync::watch::Receiver<bool>,
     },
     /// Discord's default sticker packs, as its own client offers them;
     /// [`Event::StickerPacks`] follows, and [`Event::KeptStickerPacks`] first
@@ -3387,6 +3628,7 @@ pub enum DiscordCommand {
     /// Lottie one drawn as it animates; [`Event::StickerPicture`] follows.
     StickerPicture {
         url: String,
+        cancelled: tokio::sync::watch::Receiver<bool>,
     },
     /// Post sticker `id` in `room` as a message of its own, as Discord's
     /// client does, as a reply to timeline item `reply` when the composer
@@ -3663,6 +3905,10 @@ pub enum DiscordCommand {
     /// servers, by their server ids, in one request, as a rail folder's menu
     /// does for its servers. Snapshots show it once Discord confirms it; a
     /// failure comes back as [`Event::Error`].
+    ThreadNotifications {
+        room: String,
+        change: NotificationChange,
+    },
     FolderNotifications {
         servers: Vec<String>,
         change: NotificationChange,
@@ -3810,6 +4056,10 @@ pub enum DiscordCommand {
     },
     /// Change a Discord channel's or category's settings, or delete it;
     /// [`Event::ChannelSaved`] follows.
+    EditThread {
+        room: String,
+        edit: ThreadEdit,
+    },
     EditChannel {
         room: String,
         kind: ChannelKind,
@@ -3888,6 +4138,17 @@ pub enum DiscordCommand {
         folder: bool,
         before: Option<bool>,
     },
+    /// Changes a Discord folder's name and colour, by its Discord id: its
+    /// name, none for no name, and its colour as RGB, none for Discord's
+    /// default. With `delete` set the folder is taken apart instead, its
+    /// servers staying in their places, each on its own.
+    /// [`Event::FolderSaved`] follows.
+    EditFolder {
+        folder: String,
+        name: Option<String>,
+        color: Option<u32>,
+        delete: bool,
+    },
     /// Share the game the Discord account plays, or stop;
     /// [`Event::ShowGameSet`] follows.
     ShowGame(bool),
@@ -3909,15 +4170,18 @@ pub enum DiscordCommand {
     },
     /// Nobody has used Yapfast since then, in Unix milliseconds, or someone is
     /// using it again; Discord goes AFK, and idle if `show_idle`, as its web
-    /// client does.
+    /// client does, after `idle_after_ms` when a plugin set one
+    /// (`presence.idle_options`; 0 never shows idle).
     Inactive {
         since: Option<u64>,
         show_idle: bool,
+        idle_after_ms: Option<u64>,
     },
     /// Connect the Discord account that is active on this device, in place
     /// of the one running: after linking another, which becomes the active
     /// one. [`Event::DiscordAccounts`] follows.
-    Start,
+    #[cfg(feature = "discord")]
+    Start(crate::discord_link::Connection),
     /// Retry a disconnected gateway without resetting its limits.
     Reconnect,
     /// Make the linked Discord account with this id the active one and
@@ -3967,6 +4231,9 @@ pub enum DiscordCommand {
     /// [`DiscordCommand::Pictures`], that haven't come yet: nothing will show
     /// them.
     CancelPictures(Vec<String>),
+    /// Drop the cache's references to decoded previews. Rows still on
+    /// screen keep their own pictures.
+    ReleasePreviews,
     /// A Discord wishlist by its id; [`Event::Wishlist`] follows.
     Wishlist {
         id: String,
@@ -5048,6 +5315,8 @@ pub enum Event {
         result: Result<(), String>,
     },
     Voice(voice::State),
+    /// Someone started a Discord Activity in this Discord channel.
+    DiscordActivityStarted(String),
     /// A profile [`DiscordCommand::Profile`] asked for, or why Discord didn't give it.
     Profile {
         user: String,
@@ -5118,6 +5387,37 @@ pub enum Event {
     /// Discord's servers, voice channels and who is in them.
     #[cfg(feature = "discord")]
     Discord(Arc<yapfast_discord::service::Snapshot>),
+    /// The plugin system: a hook's answer or a plugin's state change from the
+    /// bridge, or something a tap saw that a plugin subscribed to. It arrives
+    /// by the same path as every other event, which is how a held send
+    /// completes without anything polling for it.
+    #[cfg(feature = "plugins")]
+    Plugin(crate::application::plugins::News),
+    /// How one Discord request made for a plugin met Discord's rate limits.
+    #[cfg(feature = "plugins")]
+    PluginRate {
+        plugin: String,
+        note: crate::plugins::rates::Note,
+    },
+    /// The Discord session is about to publish these activities on the
+    /// account: the plugins' `activity_pre_publish` chain may rewrite them,
+    /// answered with [`DiscordCommand::PluginPresence`] under `id`.
+    #[cfg(feature = "plugins")]
+    PluginPresence {
+        id: u64,
+        activities: serde_json::Value,
+    },
+    /// The answer to a [`DiscordCommand::PluginAsk`], for the plugin's call.
+    #[cfg(feature = "plugins")]
+    PluginAnswered {
+        plugin: String,
+        call: u64,
+        answer: yapfast_plugin_api::call::HostReturn,
+    },
+    /// What the linked Spotify plays, from the song the session shares, for a
+    /// plugin's `spotify_state`.
+    #[cfg(feature = "plugins")]
+    SpotifyShared(serde_json::Value),
     /// The video [`Command::PlayVideo`] plays, as it changes; none once it stops.
     Video(Option<Video>),
     /// The voice message [`Command::PlayVoiceMessage`] plays, as it
@@ -5171,6 +5471,9 @@ pub enum Event {
     StatusSet(Result<(), String>),
     /// Whether the account's server folders were saved.
     ServerFiled(Result<(), String>),
+    /// Whether [`DiscordCommand::EditFolder`] saved the folder's name and
+    /// colour, or took it apart, or why not.
+    FolderSaved(Result<(), String>),
     /// Whether [`DiscordCommand::FavoriteChannel`] was saved, or why not.
     ChannelFavorited(Result<(), String>),
     /// Whether [`DiscordCommand::ShowGame`] changed it, or why not.
@@ -5197,7 +5500,7 @@ pub enum Event {
     DiscordSwitched,
     /// The account just unlinked, or signed out of, with none left, was
     /// linked with a pasted token, or before Yapfast kept how, so its session
-    /// stays signed in: a pasted token's is the app or browser it came from.
+    /// was left alone to avoid signing the original app out.
     DiscordSessionKept,
     /// [`DiscordCommand::Peek`]'s messages, oldest first, or why they didn't
     /// come.
@@ -5757,6 +6060,9 @@ pub enum Event {
     Sync(bool),
     Error(String),
     LoggedOut,
+    /// The plugin runtime changed what a plugin draws.
+    #[cfg(feature = "plugins")]
+    PluginSlot(crate::plugins::slots::Output),
 }
 
 pub fn sort_members(members: &mut [ChatMember]) {
@@ -5784,7 +6090,7 @@ pub(crate) fn decode_view(data: &[u8]) -> Option<Picture> {
 /// by `height`. A smaller image keeps its size: enlarging it would blur it
 /// and cost memory, and the viewer sizes images from their own dimensions.
 pub fn decode_picture(data: &[u8], width: u32, height: u32) -> Option<Picture> {
-    decode_kept_picture(data, width, height, None)
+    decode_kept_picture(data.into(), width, height, None)
 }
 
 /// The picture in `file`, as [`decode_picture`] decodes one, read where it
@@ -5794,7 +6100,7 @@ pub fn decode_picture_at(file: &std::path::Path, width: u32, height: u32) -> Opt
     let opened = std::fs::File::open(file).ok()?;
     // SAFETY: Yapfast's own files, which nothing changes while they're read.
     let data = unsafe { memmap2::Mmap::map(&opened) }.ok()?;
-    decode_kept_picture(&data, width, height, Some(file))
+    decode_kept_picture((&data[..]).into(), width, height, Some(file))
 }
 
 /// A Lottie sticker's JSON, decoded as [`decode_picture`] decodes a picture.
@@ -5832,14 +6138,25 @@ fn decode_kept_lottie(
     })
 }
 
+/// Discord serves ordinary icons and avatars at this size.
+#[cfg(feature = "discord")]
+pub(crate) const ICON_SIDE: u32 = 128;
+
+/// An owned input lets the first fitted copy replace the source pixels.
+#[cfg(feature = "discord")]
+pub(crate) fn decode_icon(data: Vec<u8>) -> Option<Picture> {
+    decode_kept_picture(data.into(), ICON_SIDE, ICON_SIDE, None)
+}
+
 /// [`decode_picture`], with an animation reading its frames from `kept`
 /// when it's `data`'s file, rather than from a copy of `data`.
 fn decode_kept_picture(
-    data: &[u8],
+    input: std::borrow::Cow<'_, [u8]>,
     width: u32,
     height: u32,
     kept: Option<&std::path::Path>,
 ) -> Option<Picture> {
+    let data = input.as_ref();
     #[cfg(feature = "discord")]
     if crate::video::is_video(data) {
         return crate::video::decode_kept_animation(data, width, height, kept);
@@ -5847,36 +6164,116 @@ fn decode_kept_picture(
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
         .ok()?;
-    if let Some(format) = reader.format()
-        && let Some(animation) = decode_animation(data, format, width, height, kept)
-    {
+    let format = reader.format()?;
+    if let Some(animation) = decode_animation(data, format, width, height, kept) {
         return Some(animation);
     }
+    reader.limits(picture_limits());
+    let decoded = reader.decode().ok()?;
+    // Only keep an icon's source when it saves at least a quarter of the
+    // pixels and restoring it never involves a large decode or resize.
+    #[cfg(feature = "discord")]
+    if format == image::ImageFormat::Png
+        && decoded.width() == ICON_SIDE
+        && decoded.height() == ICON_SIDE
+        && input.len() < (ICON_SIDE * ICON_SIDE * 3) as usize
+        && let std::borrow::Cow::Owned(png) = input
+    {
+        let mut picture = still_picture(decoded, width, height);
+        let source = IconSource {
+            first: Some(picture.rgba),
+            png: png.into_boxed_slice(),
+        };
+        picture.rgba = Pixels(Storage::Icon(Box::new(Icon {
+            source: std::sync::Mutex::new(source),
+            full: std::sync::OnceLock::new(),
+        })));
+        return Some(picture);
+    }
+    Some(still_picture(decoded, width, height))
+}
+
+fn picture_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
+    limits
+}
+
+/// Read a still directly from the encrypted cache's seekable reader.
+/// Animations and videos need the frame index built by decode_picture.
+#[cfg(feature = "discord")]
+pub(crate) fn read_still(
+    mut input: impl std::io::BufRead + std::io::Seek,
+    width: u32,
+    height: u32,
+) -> Option<Picture> {
+    use image::{
+        ImageFormat,
+        codecs::{png::PngDecoder, webp::WebPDecoder},
+    };
+
+    // As ImageReader::decode does, reserve the output before handing
+    // the decoder the remaining budget.
+    fn decode(mut decoder: impl image::ImageDecoder) -> Option<image::DynamicImage> {
+        let mut limits = picture_limits();
+        limits.reserve(decoder.total_bytes()).ok()?;
+        decoder.set_limits(limits).ok()?;
+        image::DynamicImage::from_decoder(decoder).ok()
+    }
+
+    let mut reader = image::ImageReader::new(&mut input)
+        .with_guessed_format()
+        .ok()?;
+    let decoded = match reader.format()? {
+        ImageFormat::Jpeg => {
+            reader.limits(picture_limits());
+            reader.decode().ok()?
+        }
+        ImageFormat::Png => {
+            let png = PngDecoder::with_limits(reader.into_inner(), picture_limits()).ok()?;
+            if png.is_apng().ok()? {
+                return None;
+            }
+            decode(png)?
+        }
+        ImageFormat::WebP => {
+            let webp = WebPDecoder::new(reader.into_inner()).ok()?;
+            if webp.has_animation() {
+                return None;
+            }
+            decode(webp)?
+        }
+        _ => return None,
+    };
+    // A decoder may stop at the last pixel. Read through the end so
+    // the encrypted cache also authenticates the final chunk.
+    std::io::copy(&mut input, &mut std::io::sink()).ok()?;
+    Some(still_picture(decoded, width, height))
+}
+
+fn still_picture(decoded: image::DynamicImage, width: u32, height: u32) -> Picture {
     let picture = if decoded.width() > width || decoded.height() > height {
         decoded.thumbnail(width, height)
     } else {
         decoded
     }
     .into_rgba8();
-    Some(Picture {
+    Picture {
         width: picture.width(),
         height: picture.height(),
         rgba: Pixels::new(picture.width(), picture.height(), picture.into_raw()),
         animation: None,
-    })
+    }
 }
 
 /// An SVG drawn to fit `width` by `height`, keeping its shape. Only for Discord's
 /// own assets: [`decode_picture`] leaves SVGs out, as anyone can upload a file.
 pub fn decode_svg(data: &[u8], width: u32, height: u32) -> Option<Picture> {
     use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
+    let tree =
+        usvg::Tree::from_data(data, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
     let size = tree.size();
     let scale = (width as f32 / size.width()).min(height as f32 / size.height());
     let (w, h) = (
@@ -6261,6 +6658,8 @@ pub fn can_restore(root: &std::path::Path) -> bool {
 /// A Discord account linked on this device, as the account switcher lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscordAccount {
+    /// Discord rejected the saved credential. Only a new login can activate it.
+    pub needs_login: bool,
     /// Discord's id for the account, or an id of Yapfast's own for a login
     /// that hasn't said whose it is yet.
     pub id: String,
@@ -6291,17 +6690,27 @@ impl DiscordAccount {
 
 /// A new message that should notify the person, by their notification settings on its
 /// network.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notification {
     /// The conversation it came in.
     pub room: String,
     pub author: String,
+    /// Its author's id and the message's, as the timeline names it, for the
+    /// plugins that gate notifications; empty where the network gives none.
+    pub author_id: String,
+    pub message: String,
     /// The message as plain text.
     pub body: String,
     /// The address of the author's picture; see [`DiscordCommand::Pictures`].
     pub avatar: Option<String>,
     /// It mentions this account, rather than notifying as any message there does.
     pub mention: bool,
+    /// Sent @silent, which Discord's client tells of without a sound.
+    pub silent: bool,
+    /// The author of the message it replies to, by id and by name, for the
+    /// plugins that gate notifications; empty for no reply.
+    pub reply_author_id: String,
+    pub reply_author: String,
 }
 
 /// A notification ready to show: its conversation, a title naming who wrote where, the
@@ -6316,6 +6725,33 @@ pub struct Alert {
     pub call: bool,
     /// A message mentioning this account.
     pub mention: bool,
+    /// It shows without its sound, as a plugin gating it asked.
+    pub quiet: bool,
+    /// Its sound at this share of its loudness, in percent, as a plugin
+    /// gating it asked; none plays it as loud as the settings say.
+    pub volume: Option<u8>,
+    /// The plugin that sent it with `notify.send`, which a click on it may
+    /// be for.
+    pub plugin: Option<PluginAlert>,
+}
+
+/// A plugin's own notification: which plugin, and what a click on it does
+/// when the plugin asked for one with a room or an id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginAlert {
+    pub plugin: String,
+    /// The click hands the plugin a `clicked` input with `id`, and opens
+    /// `room` when it names one.
+    pub click: bool,
+    pub id: String,
+    pub room: Option<String>,
+    /// Its buttons, by id and words, as the system draws them; a press hands
+    /// the plugin `clicked` with the button's id.
+    pub buttons: Vec<(String, String)>,
+    /// It is Yapfast's own notification about a message, carrying a gating
+    /// plugin's buttons (`notification_pre_show`): a click on it opens its
+    /// room as Yapfast's own does, and only a button's press is the plugin's.
+    pub own: bool,
 }
 
 /// What woke the actor. Each network's own events are handled by its module.
@@ -6339,6 +6775,11 @@ pub async fn run(
     events: UnboundedSender<Event>,
 ) {
     let remembered = root.join(voice::DEVICES);
+    #[cfg(feature = "discord")]
+    let (start, connection) = match start {
+        Start::Discord(connection) => (Start::Restore, Some(connection)),
+        start => (start, None),
+    };
     #[cfg(feature = "matrix")]
     let session = match crate::matrix_chat::open(root, start).await {
         Ok(session) => session,
@@ -6350,7 +6791,7 @@ pub async fn run(
     // Discord connects when this device has a linked account; see docs/discord/README.md.
     // Why a linked account isn't running answers the commands that need it.
     #[cfg(feature = "discord")]
-    let (mut discord, mut discord_error) = match crate::discord_text::Chat::start() {
+    let (mut discord, mut discord_error) = match crate::discord_text::Chat::start(connection) {
         Ok(discord) => (discord, None),
         Err(error) => (None, Some(discord_failed(&error))),
     };
@@ -6363,7 +6804,7 @@ pub async fn run(
         let refused = match start {
             Start::Login { .. } => Some("This build of Yapfast has no Matrix sign-in."),
             #[cfg(feature = "discord")]
-            Start::Restore if discord.is_none() => Some(
+            Start::Restore | Start::Discord(_) if discord.is_none() => Some(
                 discord_error
                     .as_deref()
                     .unwrap_or("Link your Discord account to sign in."),
@@ -6405,7 +6846,7 @@ pub async fn run(
     let _ = events.send(Event::Connected {
         user: "Discord".into(),
         trusted: true,
-        storage: "The Discord token is stored in the OS credential store.",
+        storage: crate::discord_link::login_storage(),
     });
 
     // The actor waits on network events rather than polling the account or the UI.
@@ -6454,10 +6895,17 @@ pub async fn run(
                 }
                 #[cfg(feature = "discord")]
                 Route::Discord => match command {
-                    Command::Discord(DiscordCommand::Start) => {
+                    Command::Discord(DiscordCommand::Start(connection)) => {
                         // Linking saved the login and made it the active one.
                         let replacing = discord.is_some();
-                        connect_discord(&mut discord, &mut discord_error, &linked, &voice, &events);
+                        connect_discord(
+                            Some(connection),
+                            &mut discord,
+                            &mut discord_error,
+                            &linked,
+                            &voice,
+                            &events,
+                        );
                         if replacing {
                             let _ = events.send(Event::DiscordSwitched);
                         }
@@ -6467,6 +6915,7 @@ pub async fn run(
                         match yapfast_discord::token::switch(&id) {
                             Ok(()) => {
                                 connect_discord(
+                                    None,
                                     &mut discord,
                                     &mut discord_error,
                                     &linked,
@@ -6496,6 +6945,7 @@ pub async fn run(
                             match remaining {
                                 Ok(Some(_)) => {
                                     connect_discord(
+                                        None,
                                         &mut discord,
                                         &mut discord_error,
                                         &linked,
@@ -6574,6 +7024,7 @@ pub async fn run(
                                     Ok(Some(_))
                                 ) {
                                     connect_discord(
+                                        None,
                                         &mut discord,
                                         &mut discord_error,
                                         &linked,
@@ -6631,6 +7082,7 @@ fn discord_failed(error: &anyhow::Error) -> String {
 /// takes its files. Why it couldn't connect answers the commands that need it.
 #[cfg(feature = "discord")]
 fn connect_discord(
+    connection: Option<crate::discord_link::Connection>,
     discord: &mut Option<crate::discord_text::Chat>,
     discord_error: &mut Option<String>,
     linked: &tokio::sync::watch::Sender<Option<yapfast_discord::service::Discord>>,
@@ -6638,7 +7090,7 @@ fn connect_discord(
     events: &UnboundedSender<Event>,
 ) {
     stop_discord(discord, linked, voice, false);
-    let started = crate::discord_text::Chat::start()
+    let started = crate::discord_text::Chat::start(connection)
         .and_then(|started| started.ok_or_else(|| anyhow::anyhow!("its login wasn't saved")));
     match started {
         Ok(started) => {
@@ -6668,6 +7120,7 @@ fn send_discord_accounts(events: &UnboundedSender<Event>) {
         .accounts
         .into_iter()
         .map(|account| DiscordAccount {
+            needs_login: account.needs_login,
             avatar: Some(account.avatar).filter(|avatar| !avatar.is_empty()),
             id: account.id,
             name: if account.name.is_empty() {
@@ -6686,8 +7139,8 @@ fn send_discord_accounts(events: &UnboundedSender<Event>) {
 
 /// Stops the running Discord account, the active one: leaves its call and,
 /// with `log_out`, ends its session on Discord if Yapfast's QR login made
-/// it. A pasted token's session is the app or browser it came from, which
-/// stays signed in; says whether it was one. Called before the account is
+/// it. Returns whether Yapfast skipped logout to protect the original app's
+/// session. Called before the account is
 /// forgotten, which takes how it was linked.
 #[cfg(feature = "discord")]
 fn stop_discord(
@@ -7011,6 +7464,30 @@ mod tests {
         data
     }
 
+    #[cfg(feature = "discord")]
+    #[test]
+    fn a_fitted_icon_can_restore_the_exact_original_once() {
+        let mut data = Vec::new();
+        image::RgbaImage::from_fn(128, 128, |x, y| image::Rgba([x as u8, y as u8, 201, 188]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut data),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let icon = decode_icon(data.clone()).unwrap();
+        let first = icon.rgba.take_for_fit().unwrap();
+        assert!(icon.rgba.take_for_fit().is_none());
+        assert_eq!(first, icon.rgba);
+        assert_eq!(first.straight_rgba(), icon.rgba.straight_rgba());
+        let original = decode_icon(data).unwrap();
+        assert_eq!(original.rgba, first);
+        assert!(original.rgba.take_for_fit().is_none());
+        for size in [64, 256] {
+            let other = decode_icon(png(size, size)).unwrap();
+            assert!(other.rgba.take_for_fit().is_none());
+        }
+    }
+
     #[test]
     fn notification_text_keeps_lines_and_cuts_long_messages() {
         assert_eq!(
@@ -7020,6 +7497,26 @@ mod tests {
         let long = "word ".repeat(100);
         let text = notification_text(&long);
         assert!(text.ends_with('…') && text.chars().count() <= 301);
+    }
+
+    #[cfg(feature = "discord")]
+    #[test]
+    fn a_streamed_still_matches_a_download_and_leaves_animations_to_the_player() {
+        use image::ImageFormat::{Jpeg, Png, WebP};
+        use std::io::Cursor;
+        let pixels = image::RgbImage::from_fn(256, 183, |x, y| {
+            image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+        });
+        for format in [Png, Jpeg, WebP] {
+            let mut data = Cursor::new(Vec::new());
+            pixels.write_to(&mut data, format).unwrap();
+            let data = data.into_inner();
+            let read = read_still(Cursor::new(&data), 150, 100).unwrap();
+            assert_eq!(read, decode_picture(&data, 150, 100).unwrap());
+        }
+        assert!(read_still(Cursor::new(gif(4, 3)), 10, 10).is_none());
+        assert!(read_still(Cursor::new(png(8193, 1)), 10, 10).is_none());
+        assert!(read_still(Cursor::new(b"not an image"), 10, 10).is_none());
     }
 
     #[test]

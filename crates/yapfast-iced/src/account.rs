@@ -9,6 +9,7 @@ use iced::{
 use yapfast_core::{
     application::AppState,
     chat::{CustomStatus, Presence},
+    i18n::tr,
     voice,
 };
 
@@ -120,7 +121,7 @@ fn custom_words(status: &CustomStatus) -> (String, Option<String>) {
 pub fn account(state: &AppState) -> Account {
     // The profile's name, else the account's id with a Matrix id's server
     // left off.
-    let id = state.account.as_deref().unwrap_or("Preview");
+    let id = state.account.as_deref().unwrap_or(tr("Preview"));
     let name = state.account_name.as_deref().unwrap_or_else(|| {
         id.strip_prefix('@')
             .and_then(|rest| rest.split_once(':'))
@@ -145,19 +146,24 @@ pub fn account(state: &AppState) -> Account {
         )
     });
     let words = if state.preview {
-        "Local only".to_owned()
+        tr("Local only").to_owned()
     } else if let Some(shared) = shared.as_ref().filter(|shared| !shared.bullet) {
         shared.words.clone()
     } else if let Some((words, _)) = &custom {
         words.clone()
     } else if let Some(playing) = playing {
         playing.name.clone()
+    } else if live
+        && state.discord_online
+        && let Some(status) = state.discord_presence
+    {
+        tr(crate::status::presence_label(status)).to_owned()
     } else if let Some(status) = &state.account_status {
         status.clone()
     } else if state.online {
-        "Online".to_owned()
+        tr("Online").to_owned()
     } else {
-        "Offline, sync paused".to_owned()
+        tr("Offline, sync paused").to_owned()
     };
     let presence = if cfg!(feature = "matrix") || state.preview {
         None
@@ -305,12 +311,16 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         Some(theme.panel),
     );
     let second: Element<'a, Message> = if pointed && !account.username.is_empty() {
-        text(account.username.as_str())
-            .size(theme.type_size("small", 13.0))
-            .font(theme.font("small", crate::fonts::REGULAR))
-            .color(theme.muted)
-            .wrapping(text::Wrapping::None)
-            .into()
+        // The username is personal information to streamer mode, as
+        // Discord's panel hides it; the name shown stays.
+        ctx.cover(
+            crate::privacy::Detail::Usernames,
+            text(account.username.as_str())
+                .size(theme.type_size("small", 13.0))
+                .font(theme.font("small", crate::fonts::REGULAR))
+                .color(theme.muted)
+                .wrapping(text::Wrapping::None),
+        )
     } else {
         let ink = StatusInk::under_name(ctx.look.theme, 1.0);
         let painted = account.status_unicode_emoji.and_then(|emoji| {
@@ -323,7 +333,10 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
                 .map_or("", |(_, words)| words);
             Some((picture, words))
         });
-        ctx.status_line_with_emoji(&account.status, ink, painted)
+        ctx.cover(
+            crate::privacy::Detail::Statuses,
+            ctx.status_line_with_emoji(&account.status, ink, painted),
+        )
     };
     let lit = theme.wash(0.08);
     let open = account
@@ -332,15 +345,22 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     let names = mouse_area(
         container(
             column![
-                // Account names use the theme's body face in the dock.
-                crate::elide::elide(account.name.as_str())
-                    .size(15.0)
-                    .font(if theme.packaged() {
-                        theme.font("body", BOLD)
-                    } else {
-                        BOLD
-                    })
-                    .color(theme.text),
+                // As Slint's dock: 15 px bold in the window's own face (a
+                // theme's body), not the theme's names; cut with "…" where
+                // the card is narrow, as Discord's. Streamer mode covers it
+                // with the display names.
+                ctx.cover_name(
+                    account.name.as_str(),
+                    Some(account.username.as_str()),
+                    crate::elide::elide(account.name.as_str())
+                        .size(15.0)
+                        .font(if theme.packaged() {
+                            theme.font("body", BOLD)
+                        } else {
+                            BOLD
+                        })
+                        .color(theme.text),
+                ),
                 second
             ]
             .width(Length::Fill),
@@ -360,6 +380,25 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     )
     .on_enter(Message::Account(Event::Point(true)))
     .on_exit(Message::Account(Event::Point(false)));
+    // A plugin that replaces the account's name draws in its place; the
+    // picture, the status menu and the call buttons stay Yapfast's.
+    #[cfg(feature = "plugins")]
+    let names = match crate::plugin_slots::replaced(
+        ctx,
+        yapfast_core::plugins::slots::Slot::AccountIdentity,
+        state.account.as_deref().unwrap_or_default(),
+        false,
+    ) {
+        Some(drawn) => mouse_area(
+            container(drawn)
+                .padding([0, 6])
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .align_y(Alignment::Center)
+                .clip(true),
+        ),
+        None => names,
+    };
     let names = match open.clone() {
         Some(open) => names
             .on_press(open)
@@ -371,23 +410,23 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         ctx.layout.deafen_on_join,
     );
     let (mic, mic_label) = if account.speaking_blocked {
-        (Icon::MicOff, "Speaking is restricted in this channel")
+        (Icon::MicOff, tr("Speaking is restricted in this channel"))
     } else if account.shown_muted(join) {
         (
             Icon::MicOff,
             if account.in_call {
-                "Unmute"
+                tr("Unmute")
             } else {
-                "Join calls unmuted"
+                tr("Join calls unmuted")
             },
         )
     } else {
         (
             Icon::Mic,
             if account.in_call {
-                "Mute"
+                tr("Mute")
             } else {
-                "Join calls muted"
+                tr("Join calls muted")
             },
         )
     };
@@ -395,18 +434,18 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         (
             Icon::HeadphoneOff,
             if account.in_call {
-                "Undeafen"
+                tr("Undeafen")
             } else {
-                "Join calls undeafened"
+                tr("Join calls undeafened")
             },
         )
     } else {
         (
             Icon::Headphones,
             if account.in_call {
-                "Deafen"
+                tr("Deafen")
             } else {
-                "Join calls deafened"
+                tr("Join calls deafened")
             },
         )
     };
@@ -486,7 +525,7 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
                     device(mic, mic_label, account.shown_muted(join), 20, Event::Mute),
                     crate::call::Popup::Input
                 ),
-                caret("Input options", crate::call::Popup::Input),
+                caret(tr("Input options"), crate::call::Popup::Input),
             ]
             .align_y(Alignment::Center),
         ),
@@ -503,7 +542,7 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
                     ),
                     crate::call::Popup::Output
                 ),
-                caret("Output options", crate::call::Popup::Output),
+                caret(tr("Output options"), crate::call::Popup::Output),
             ]
             .align_y(Alignment::Center),
         ),
@@ -516,7 +555,7 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         controls.push(tinted_button(
             ctx,
             Icon::Refresh,
-            "Reconnect",
+            tr("Reconnect"),
             theme.secondary,
             20,
             (!state.busy).then_some(Message::Account(Event::Reconnect)),
@@ -527,7 +566,7 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     let controls = controls.push(tinted_button(
         ctx,
         Icon::Settings,
-        "Settings",
+        tr("Settings"),
         theme.text,
         24,
         Some(crate::app::settings(crate::settings::Event::Reopen)),
@@ -558,8 +597,13 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
             })
             .align_y(Alignment::Center),
         container(names).padding([6, 0]).height(Length::Fill),
-        controls,
-    ]
+    ];
+    // Streamer mode's pill, while it's on (`privacy_notice`).
+    let card = match crate::privacy_notice::pill(ctx) {
+        Some(pill) => card.push(pill),
+        None => card,
+    }
+    .push(controls)
     .spacing(5)
     .padding(Padding {
         right: 14.0,

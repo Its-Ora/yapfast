@@ -23,8 +23,11 @@ pub mod camera;
 pub mod chat;
 pub mod cli;
 #[cfg(feature = "discord")]
+pub mod client_sounds;
+#[cfg(feature = "discord")]
 pub mod clip;
 pub mod clock;
+pub mod clock_format;
 #[cfg(feature = "discord")]
 mod declick;
 #[cfg(feature = "discord")]
@@ -36,6 +39,8 @@ pub mod discord;
 pub mod discord_audio;
 #[cfg(feature = "discord")]
 pub mod discord_link;
+#[cfg(feature = "discord")]
+pub mod discord_network;
 #[cfg(feature = "discord")]
 pub mod discord_text;
 #[cfg(feature = "discord")]
@@ -49,6 +54,7 @@ pub mod encode;
 #[cfg(feature = "matrix")]
 pub mod experiment;
 pub mod frames;
+pub mod i18n;
 pub mod keybinds;
 pub mod layout_file;
 pub mod leveling;
@@ -72,6 +78,8 @@ pub mod noise;
 pub mod picture;
 #[cfg(feature = "discord")]
 pub mod playback;
+#[cfg(feature = "plugins")]
+pub mod plugins;
 pub mod push_to_talk;
 #[cfg(feature = "discord")]
 pub mod ring;
@@ -83,11 +91,15 @@ pub mod session;
 pub mod soundboard;
 pub mod sounds;
 pub mod spoiler;
+pub mod startup;
 #[cfg(feature = "discord")]
 pub mod stream_audio;
 #[cfg(feature = "discord")]
 pub mod stream_worker;
 pub mod theme;
+#[cfg(feature = "plugins")]
+pub use yapfast_plugins::tweaks;
+
 pub mod themes;
 #[cfg(feature = "discord")]
 pub mod video;

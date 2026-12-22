@@ -44,6 +44,7 @@ mod call;
 use yapfast_iced_kit::canvas;
 mod channel_settings;
 mod client;
+mod code;
 mod commands;
 mod components;
 mod composer;
@@ -92,17 +93,41 @@ mod members;
 mod menus;
 mod message;
 mod mfa;
+mod nudge;
 mod onboarding;
 mod paint;
+mod pane_fold;
 mod peek;
 mod people;
 mod person_menu;
 mod picker;
 mod pictures;
+#[cfg(feature = "plugins")]
+mod plugin_column;
+#[cfg(feature = "plugins")]
+mod plugin_keys;
+#[cfg(feature = "plugins")]
+mod plugin_overlay;
+#[cfg(feature = "plugins")]
+mod plugin_safe;
+#[cfg(feature = "plugins")]
+mod plugin_slots;
+#[cfg(feature = "plugins")]
+mod plugin_tabs;
+#[cfg(feature = "plugins")]
+mod plugin_toasts;
+#[cfg(feature = "plugins")]
+mod plugin_tree;
+#[cfg(feature = "plugins")]
+mod plugins_ui;
+mod row_drag;
 use yapfast_iced_kit::piece;
+mod paging;
 mod place_menus;
 mod playback;
 mod polls;
+mod privacy;
+mod privacy_notice;
 use yapfast_iced_kit::popover;
 use yapfast_iced_kit::renderer;
 mod header_popovers;
@@ -153,7 +178,7 @@ mod window_bar;
 mod tests;
 
 use std::{
-    cell::RefCell,
+    cell::Cell,
     path::PathBuf,
     sync::{Arc, OnceLock},
 };
@@ -164,8 +189,8 @@ use yapfast_core::{application::Action, runtime::BackgroundRuntime};
 use crate::{app::App, client::Client};
 pub use desktop::{
     Autostart, ColorSchemes, Desktop, Drag, Heard, IconChoice, IconTarget, Notifier, Offered,
-    PasteReader, PointerAt, Tell, Toggled, Tray, TrayChoice, UpdateChoices, UpdateStatus, Updates,
-    UpdatesShown,
+    PasteReader, PointerAt, Tell, Toggled, Tray, TrayChoice, TrayVoice, UpdateChoices,
+    UpdateStatus, Updates, UpdatesShown,
 };
 /// The window the desktop's parts act on, by its handles.
 pub use iced::window::Window;
@@ -252,6 +277,10 @@ pub fn run(
         themes::develop(folder);
     }
     renderer::choose(plan.gpu);
+    // Safe mode watches the run from here: a panic or a hang on a plugin is
+    // written down for the next start, which asks about it.
+    #[cfg(feature = "plugins")]
+    yapfast_core::plugins::watch_the_run();
     BUILD.set(options.build).ok();
     desktop::install(options.desktop);
     pictures::install();
@@ -276,9 +305,16 @@ pub fn run(
     let mut client = Client::new(runtime, root);
     if options.preview {
         client.dispatch(Action::Preview);
+        // The preview's plugins are its data directory's, so a plugin can be
+        // tried over the sample conversations; a saved session opens them
+        // when it starts, below.
+        #[cfg(feature = "plugins")]
+        client.start_plugins();
     } else if restore {
         client.dispatch(Action::Restore);
     }
+    // The kit's own few texts read in the window's language.
+    yapfast_iced_kit::words::translate_with(yapfast_core::i18n::tr);
     let test_size = test_size();
     let size = test_size.unwrap_or(SIZE);
     // iced calls `boot` once; the client goes into the window then. It runs
@@ -294,32 +330,40 @@ pub fn run(
         gpu_failed: plan.failed,
         fixed_size: test_size.is_some(),
     };
-    let client = RefCell::new(Some((client, start)));
+    // iced retains the boot closure for the window's lifetime. Keep only a
+    // pointer there so it doesn't reserve a second Client after startup.
+    let client = Cell::new(Some(Box::new((client, start))));
+    // iced moves the daemon state through several layers at startup. Move
+    // one pointer instead of copying the window and its plugin state.
+    struct Window(Box<App>);
+    fn view(window: &Window, id: iced::window::Id) -> iced::Element<'_, app::Message> {
+        window.0.view_of(id)
+    }
     let boot = move || {
-        let (client, start) = client
-            .borrow_mut()
-            .take()
-            .expect("iced boots the window once");
+        let (client, start) = *client.take().expect("iced boots the window once");
         let (mut app, task) = App::new(client, size);
         let shell = app.start_shell(start);
-        (app, Task::batch([task, shell]))
+        (Window(Box::new(app)), Task::batch([task, shell]))
     };
     tracing::info!(
         background = options.background,
         gpu = plan.gpu,
         "starting the iced window"
     );
-    let ran = iced::daemon(boot, App::update, App::view_of)
+    let ran = iced::daemon(boot, |w: &mut Window, message| w.0.update(message), view)
         .executor::<Exec>()
-        .subscription(App::subscription)
-        .title(App::title)
+        .subscription(|w| w.0.subscription())
+        .title(|w: &Window, id| w.0.title(id))
         .default_font(fonts::REGULAR)
-        .style(App::window_style)
-        .theme(|app: &App, _| app.theme())
-        .scale_factor(App::scale_factor)
+        .style(|w, theme| w.0.window_style(theme))
+        .theme(|w: &Window, _| w.0.theme())
+        .scale_factor(|w, id| w.0.scale_factor(id))
         .run();
     // What the window changed last is written before Yapfast ends.
     layout::flush_all();
+    // It ended on purpose, whichever way: nothing for the next start to ask.
+    #[cfg(feature = "plugins")]
+    yapfast_core::plugins::run_ended();
     match ran {
         Ok(()) => {}
         // Only the GPU may start when it's chosen (`renderer::choose`): the

@@ -11,8 +11,11 @@ use iced::{
 };
 use iced_test::{Simulator, simulator::click};
 use yapfast_core::{
-    application::{Action, DmScreen, Navigation, PersonAsk},
-    chat::{ChatMessage, ChatRoom, Friend, FriendRequest, Presence, Reaction, RequestPreview},
+    application::{Action, DiscoverState, DmScreen, Navigation, PersonAsk},
+    chat::{
+        ChatMessage, ChatRoom, DiscoverableServer, Friend, FriendRequest, Picture, Presence,
+        Reaction, RequestPreview,
+    },
     discord,
 };
 
@@ -44,6 +47,104 @@ fn dm_screen(app: &mut App, screen: DmScreen) {
     app.client.dispatch(Action::OpenDmScreen(screen));
     let _ = app.sync();
     assert_eq!(crate::friends::dm_screen(app), Some(screen));
+}
+
+fn icon(index: usize) -> String {
+    format!("https://cdn.discordapp.com/icons/{index}/test.png")
+}
+
+fn discover(app: &mut App, count: usize) {
+    app.client.app.state.discover = Some(DiscoverState {
+        guilds: (0..count)
+            .map(|index| DiscoverableServer {
+                id: index.to_string(),
+                name: format!("Server {index}"),
+                icon: Some(icon(index)),
+                ..Default::default()
+            })
+            .collect(),
+        total: count as u64,
+        ..Default::default()
+    });
+    dm_screen(app, DmScreen::Discover);
+}
+
+#[test]
+fn discover_shows_the_first_row_again_when_every_card_fits() {
+    let (mut app, _folder) = preview();
+    discover(&mut app, 10);
+    let mut rt = super::scroll_runaway::Runtime::new(app);
+    rt.frame(vec![]);
+    let [bottom, _] = crate::widgets::swipe(-10_000.0);
+    rt.frame(vec![bottom]);
+    assert!(!rt.app.friends.discover_pictures.contains(&icon(0)));
+    assert!(rt.app.friends.discover_pictures.contains(&icon(9)));
+
+    rt.apply(Message::Shell(crate::shell::Event::Resized(
+        iced::Size::new(1200., 1600.),
+    )));
+    rt.frame(vec![]);
+    assert_eq!(rt.app.friends.discover_pictures.len(), 10);
+    assert!(shows(&rt.app, "Server 0"));
+}
+
+#[test]
+fn discover_updates_picture_requests_when_only_the_column_count_changes() {
+    let (mut app, _folder) = preview();
+    discover(&mut app, 80);
+    let mut rt = super::scroll_runaway::Runtime::new(app);
+    rt.frame(vec![]);
+    let wide = rt.app.friends.discover_pictures.len();
+    rt.apply(Message::Shell(crate::shell::Event::Resized(
+        iced::Size::new(960., 760.),
+    )));
+    rt.frame(vec![]);
+    assert_eq!(rt.app.friends.discover_pictures.len() * 2, wide);
+    rt.apply(Message::Shell(crate::shell::Event::Resized(
+        iced::Size::new(1120., 760.),
+    )));
+    rt.frame(vec![]);
+    assert_eq!(rt.app.friends.discover_pictures.len(), wide);
+}
+
+#[test]
+fn discover_releases_pictures_outside_the_viewport_and_on_exit() {
+    let (mut app, _folder) = preview();
+    // The second server is also visible on the rail.
+    Arc::make_mut(&mut app.client.app.state.servers[0]).icon = Some(icon(1));
+    app.client.app.state.list_changes += 1;
+    discover(&mut app, 80);
+    let mut shown = app.pictures_shown(false);
+    assert!(shown.contains(&icon(0)));
+    assert!(!shown.contains(&icon(79)));
+    let picture = Arc::new(Picture::default());
+    app.client
+        .app
+        .state
+        .pictures
+        .insert(icon(1), picture.clone());
+    app.client
+        .app
+        .state
+        .pictures
+        .insert(icon(0), picture.clone());
+
+    let _ = app.update(Message::Discover(crate::discover::Event::Scrolled(
+        crate::sync::Scroll {
+            offset: 100_000.0,
+            height: 500.0,
+        },
+    )));
+    shown = app.pictures_shown(false);
+    assert!(!shown.contains(&icon(0)));
+    assert!(shown.contains(&icon(79)));
+    assert!(!app.client.state().pictures.contains_key(&icon(0)));
+    app.client.app.state.pictures.insert(icon(79), picture);
+
+    dm_screen(&mut app, DmScreen::Friends);
+    assert!(!app.client.state().pictures.contains_key(&icon(79)));
+    assert!(app.client.state().pictures.contains_key(&icon(1)));
+    assert!(app.friends.discover_scroll.is_none());
 }
 
 fn friend(id: &str, name: &str, presence: Presence) -> Friend {
@@ -144,6 +245,32 @@ fn the_friends_list_shows_those_around_or_all_and_its_search_narrows_it() {
     let _ = app.update(Message::Friends(friends::Event::Filter(String::new())));
     let _ = app.update(Message::Friends(friends::Event::Tab(friends::Tab::Online)));
     assert!(shows(&app, "Online \u{2014} 2"));
+}
+
+#[test]
+fn blocked_notice_stays_closed_for_just_the_account_that_dismissed_it() {
+    let (mut app, folder) = preview();
+    let show_friends = |app: &mut App, id: &str| {
+        change(app, |state| {
+            state.preview = false;
+            state.account = Some(id.into());
+            state.discord_user = Some(id.into());
+            state.friends = vec![friend("3", "Ann", Presence::Online)];
+            state.discord_ignored = Arc::from(["20".into()]);
+        });
+        dm_screen(app, DmScreen::Friends);
+    };
+    let note = "Looking for accounts you've blocked or ignored?";
+    show_friends(&mut app, "1");
+    assert!(shows(&app, note));
+    let _ = app.update(Message::Friends(friends::Event::DismissNote));
+    assert!(!shows(&app, note));
+    drop(app);
+    let mut app = super::start(&folder, true);
+    show_friends(&mut app, "1");
+    assert!(!shows(&app, note));
+    show_friends(&mut app, "2");
+    assert!(shows(&app, note));
 }
 
 #[test]
@@ -309,6 +436,26 @@ fn requests_list_someone_once_with_their_message() {
         ui.click("SPAM — 1").expect("the spam heading");
     });
     assert!(shows(&app, "Maybe spam"));
+    // Clicking any requester opens their full profile.
+    for (id, name, about) in [
+        ("10", "Lena", "Sent you a friend request and a message"),
+        ("11", "Max", "You sent a friend request"),
+        ("12", "Sam", "Maybe spam"),
+    ] {
+        interact(&mut app, |ui| {
+            ui.click(about).expect("the requester's row");
+        });
+        let view = app
+            .client
+            .state()
+            .profile
+            .as_ref()
+            .expect("the profile opened");
+        assert!(view.large);
+        assert_eq!(view.profile.id, id);
+        assert_eq!(view.profile.name, name);
+        let _ = app.update(Message::Profile(crate::profile::Event::Close));
+    }
 }
 
 #[test]
@@ -1106,6 +1253,8 @@ fn view_full_bio_shows_when_the_bio_is_taller_than_three_lines_as_laid_out() {
 #[test]
 fn a_hidden_member_list_keeps_no_lines_and_builds_them_again_when_shown() {
     let (mut app, _folder) = preview();
+    app.layout.sync_reduced_motion = false;
+    app.layout.reduce_motion = true;
     app.show_roster(false);
     assert!(!app.roster.lines.is_empty(), "the list shows");
     let _ = app.update(Message::Members(crate::members::Event::Toggle));
@@ -1130,6 +1279,124 @@ fn a_hidden_member_list_keeps_no_lines_and_builds_them_again_when_shown() {
         )),
         "shown again, as the roster is now"
     );
+}
+
+#[test]
+fn member_pane_animates_and_releases_its_roster_after_closing() {
+    let (mut app, _folder) = preview();
+    app.layout.sync_reduced_motion = false;
+    app.layout.reduce_motion = false;
+    app.show_roster(false);
+    let full = crate::members::shown_width(&app);
+    assert!(full > 0.0);
+    let now = std::time::Instant::now();
+    let _ = app.update(Message::Members(crate::members::Event::Toggle));
+    assert_eq!(crate::members::shown_width(&app), full);
+    assert!(!app.roster.lines.is_empty());
+    let half = now + app.theme.motion().popup / 2;
+    let _ = app.update(Message::Members(crate::members::Event::PaneFrame(half)));
+    let middle = crate::members::shown_width(&app);
+    assert!(middle > 0.0 && middle < full);
+    let _ = app.update(Message::Members(crate::members::Event::Toggle));
+    assert_eq!(crate::members::shown_width(&app), middle);
+    let end = std::time::Instant::now() + app.theme.motion().popup;
+    let _ = app.update(Message::Members(crate::members::Event::PaneFrame(end)));
+    assert_eq!(crate::members::shown_width(&app), full);
+    let _ = app.update(Message::Members(crate::members::Event::Toggle));
+    let end = std::time::Instant::now() + app.theme.motion().popup;
+    let _ = app.update(Message::Members(crate::members::Event::PaneFrame(end)));
+    assert_eq!(crate::members::shown_width(&app), 0.0);
+    assert!(app.roster.lines.is_empty());
+    assert!(crate::members::pane_subscription(&app).is_none());
+}
+
+#[test]
+fn member_pane_expands_on_hover_and_snaps_in_light_mode() {
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({ "layout": { "members": "collapsed" } }),
+        &[],
+    );
+    app.layout.sync_reduced_motion = false;
+    app.layout.reduce_motion = false;
+    assert_eq!(crate::members::shown_width(&app), 56.0);
+    let _ = app.update(Message::Members(crate::members::Event::Collapsed(true)));
+    assert_eq!(crate::members::shown_width(&app), 56.0);
+    let now = std::time::Instant::now() + app.theme.motion().popup;
+    let _ = app.update(Message::Members(crate::members::Event::PaneFrame(now)));
+    let full = crate::members::width(&app.layout, &app.theme);
+    assert_eq!(crate::members::shown_width(&app), full);
+    let _ = app.update(Message::Members(crate::members::Event::Collapsed(false)));
+    assert_eq!(crate::members::shown_width(&app), full);
+    let now = std::time::Instant::now() + app.theme.motion().popup;
+    let _ = app.update(Message::Members(crate::members::Event::PaneFrame(now)));
+    assert_eq!(crate::members::shown_width(&app), 56.0);
+    app.layout.theme_performance = yapfast_core::themes::Performance::Light;
+    let _ = app.update(Message::Members(crate::members::Event::Collapsed(true)));
+    assert_eq!(crate::members::shown_width(&app), full);
+    assert!(crate::members::pane_subscription(&app).is_none());
+}
+
+/// Part closed, the pane still has the room a theme's art reserves beside
+/// its rows, so it doesn't jump by it as it starts and stops.
+#[test]
+fn a_moving_member_pane_keeps_the_room_a_theme_reserves_in_it() {
+    let (mut app, _folder) = super::themed(
+        serde_json::json!({ "art": { "surfaces": {
+            "members": { "texture": "paper", "reserve": { "left": 24 } }
+        } } }),
+        &[],
+    );
+    app.layout.sync_reduced_motion = false;
+    app.layout.reduce_motion = false;
+    app.show_roster(false);
+    let name = |app: &mut crate::app::App| {
+        let mut at = 0.0;
+        interact(app, |ui| at = last(ui, "Riley").x);
+        at
+    };
+    let still = name(&mut app);
+    let full = crate::members::shown_width(&app);
+    let _ = app.update(Message::Members(crate::members::Event::Toggle));
+    let half = std::time::Instant::now() + app.theme.motion().popup / 2;
+    let _ = app.update(Message::Members(crate::members::Event::PaneFrame(half)));
+    let shown = crate::members::shown_width(&app);
+    assert!(shown > 0.0 && shown < full);
+    let moved = name(&mut app) - still;
+    let expected = (full + 24.0) * (1.0 - shown / full);
+    assert!((moved - expected).abs() < 1.0, "{moved}, not {expected}");
+}
+
+#[test]
+fn a_narrow_window_opens_the_member_list_over_the_chat() {
+    let (mut app, _folder) = preview();
+    app.layout.sync_reduced_motion = false;
+    app.layout.reduce_motion = true;
+    let resize = |app: &mut App, width| {
+        let size = iced::Size::new(width, 1536.0);
+        let _ = app.update(Message::Shell(crate::shell::Event::Resized(size)));
+    };
+    // A 1080 px portrait screen at 125% scale.
+    resize(&mut app, 864.0);
+    assert!(!crate::header::members_shown(&app));
+    assert!(app.roster.lines.is_empty());
+    let right = crate::conversation::chat_right(&app);
+    let _ = app.update(Message::Members(crate::members::Event::Toggle));
+    assert!(crate::header::members_shown(&app));
+    assert_eq!(crate::conversation::chat_right(&app), right);
+    interact(&mut app, |ui| {
+        assert!(last(ui, "Riley").x > right - crate::members::WIDTH);
+    });
+    resize(&mut app, 1200.0);
+    assert_eq!(
+        crate::conversation::chat_right(&app),
+        1200.0 - crate::members::WIDTH
+    );
+    resize(&mut app, 864.0);
+    let _ = app.update(Message::Members(crate::members::Event::Toggle));
+    assert!(!crate::header::members_shown(&app));
+    assert!(app.roster.lines.is_empty());
+    resize(&mut app, 1200.0);
+    assert!(!crate::header::members_shown(&app), "closed by choice");
 }
 
 #[test]
@@ -1161,6 +1428,14 @@ fn a_group_dm_lists_its_members() {
         "and lists its members"
     );
     assert!(shows(&app, "Riley"));
+
+    let size = iced::Size::new(864.0, 1536.0);
+    let _ = app.update(Message::Shell(crate::shell::Event::Resized(size)));
+    assert!(!crate::header::members_shown(&app));
+    interact(&mut app, |ui| {
+        ui.click("3 members").expect("the group toggle");
+    });
+    assert!(crate::header::members_shown(&app));
 }
 
 #[test]
@@ -1564,6 +1839,59 @@ fn repeated_left_clicks_select_a_word_or_line_in_the_timeline() {
             Some(expected)
         );
     }
+}
+
+/// In the Compact display a message's first line runs on after the name:
+/// a double click on its first word, just past the name, selects that
+/// word, the blanks before it being no part of the text.
+#[test]
+fn a_double_click_in_a_compact_line_selects_the_word_under_it() {
+    use iced::mouse::{Button, Event as Mouse};
+
+    let (mut app, _folder) = preview();
+    let _ = app.update(crate::app::settings(crate::settings::Event::Open(
+        crate::settings::Section::Accessibility,
+    )));
+    let _ = app.update(crate::settings::pref_message(
+        crate::settings::Pref::CompactDisplay(true),
+    ));
+    let _ = app.update(crate::app::settings(crate::settings::Event::Close));
+    let body = text_bounds(&app, RILEYS);
+    // The name on the text's line, which the text starts after.
+    let mut name = None;
+    {
+        let mut ui = Simulator::with_size(iced::Settings::default(), app.shell.frame, app.view());
+        let _ = ui.find(|candidate: iced_test::selector::Candidate<'_>| {
+            if let iced_test::selector::Candidate::Text {
+                content,
+                visible_bounds: Some(bounds),
+                ..
+            } = candidate
+                && content == "Riley"
+                && (bounds.center_y() - body.y - 11.0).abs() < 8.0
+            {
+                name = Some(bounds);
+            }
+            None::<()>
+        });
+    }
+    let name = name.expect("Riley's name on the line");
+    interact(&mut app, |ui| {
+        ui.point_at(Point::new(name.x + name.width + 4.0 + 8.0, body.y + 11.0));
+        ui.simulate((0..2).flat_map(|_| {
+            [
+                iced::Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+                iced::Event::Mouse(Mouse::ButtonReleased(Button::Left)),
+            ]
+        }));
+    });
+    interact(&mut app, |ui| {
+        ui.simulate([iced::Event::Mouse(Mouse::ButtonReleased(Button::Left))]);
+    });
+    assert_eq!(
+        crate::timeline::selection::copied_selection(&app).as_deref(),
+        Some("Yep")
+    );
 }
 
 #[test]

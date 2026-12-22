@@ -10,6 +10,8 @@
 //! copies or scales them into the window with libyuv, only inside the
 //! damaged part, swapping red and blue as it goes, since the core writes
 //! RGBA and the window is BGRA.
+//! On the GPU each visible source reuses its own texture until the frame
+//! size changes. The frame handle still identifies when pixels changed.
 //!
 //! Nothing polls the window. [`frames`] waits on the core's wake for each
 //! frame made (`set_frame_wake`): a camera's, from the thread that decodes
@@ -209,7 +211,8 @@ impl Drop for SlotBytes {
 static FRAME_MADE: Notify = Notify::const_new();
 
 /// Has cameras' frames made in the client's memory, with a wake for each,
-/// and the CPU renderer draw them (and a stream's) through [`draw`].
+/// and the CPU renderer draw them (and a stream's) through [`draw`], which
+/// also blurs for streamer mode.
 pub fn install() {
     picture::set_frame_buffers(|width, height| {
         Box::new(Frame {
@@ -264,8 +267,12 @@ mod yuv {
 }
 
 /// The renderer's hook (patch 13): a frame of ours, RGBA, copied or scaled
-/// into the BGRA window, only inside the clip.
+/// into the BGRA window, only inside the clip; and streamer mode's blur,
+/// whose markers blur what's drawn under them (`widgets::cover`).
 fn draw(draw: &mut iced_tiny_skia::video::Draw<'_>) -> bool {
+    if crate::widgets::cover::blur_frame(draw) {
+        return true;
+    }
     if !is_video(draw.source.as_ptr() as usize) {
         return false;
     }
@@ -368,7 +375,14 @@ impl Sources {
 }
 
 /// A source's newest frame and its size in pixels.
-type Newest = (Handle, (u32, u32));
+#[derive(Clone)]
+struct Newest {
+    source: usize,
+    handle: Handle,
+    size: (u32, u32),
+}
+
+static NEXT_SOURCE: AtomicUsize = AtomicUsize::new(0);
 
 /// What the window and [`frames`] share.
 #[derive(Default)]
@@ -436,7 +450,7 @@ impl Shared {
     }
 
     /// A source's newest frame and its size.
-    pub fn frame(&self, key: &str) -> Option<(Handle, (u32, u32))> {
+    fn frame(&self, key: &str) -> Option<Newest> {
         self.newest.lock().expect("video frames").get(key).cloned()
     }
 
@@ -460,9 +474,21 @@ impl Shared {
         let mut asked = Found::Redraw;
         for fresh in found {
             let clip = fresh.key.starts_with("clip:");
-            let first = newest
-                .insert(fresh.key, (fresh.handle, fresh.size))
-                .is_none();
+            let first = if let Some(frame) = newest.get_mut(&fresh.key) {
+                frame.handle = fresh.handle;
+                frame.size = fresh.size;
+                false
+            } else {
+                newest.insert(
+                    fresh.key,
+                    Newest {
+                        source: NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
+                        handle: fresh.handle,
+                        size: fresh.size,
+                    },
+                );
+                true
+            };
             if clip {
                 asked = Found::View(fresh.time);
             } else if first && asked == Found::Redraw {
@@ -691,7 +717,12 @@ impl<M> Widget<M, Theme, Renderer> for Video {
     ) {
         use iced::advanced::{Renderer as _, image::Renderer as _};
         let tile = layout.bounds();
-        let Some((handle, size)) = self.shared.frame(&self.key) else {
+        let Some(Newest {
+            source,
+            handle,
+            size,
+        }) = self.shared.frame(&self.key)
+        else {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: tile,
@@ -776,7 +807,9 @@ impl<M> Widget<M, Theme, Renderer> for Video {
                 );
             }
         }
-        renderer.draw_image(
+        crate::renderer::draw_video(
+            renderer,
+            source,
             raster::Image {
                 handle,
                 filter_method: raster::FilterMethod::Linear,
@@ -842,8 +875,12 @@ mod frame_tests {
         let shared = Shared::default();
         assert_eq!(shared.found(vec![fresh("bob", None)]), Found::View(None));
         assert!(shared.has("bob"));
+        let first = shared.frame("bob").unwrap();
         // The next only redraws, the newest drawn from here.
         assert_eq!(shared.found(vec![fresh("bob", None)]), Found::Redraw);
+        let next = shared.frame("bob").unwrap();
+        assert_eq!(first.source, next.source);
+        assert_ne!(first.handle.id(), next.handle.id());
         assert_eq!(
             shared.found(vec![fresh("clip:i/0", Some(40))]),
             Found::View(Some(40)),
@@ -856,5 +893,7 @@ mod frame_tests {
         // What no longer shows goes.
         shared.set(Sources::default());
         assert!(!shared.has("bob") && shared.frame("clip:i/0").is_none());
+        assert_eq!(shared.found(vec![fresh("bob", None)]), Found::View(None));
+        assert_ne!(first.source, shared.frame("bob").unwrap().source);
     }
 }

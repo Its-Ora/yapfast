@@ -320,9 +320,12 @@ pause was long, and the start of speech was held back by up to half the pause
 voice gateway drops, the connection resumes with op 7, and connects again
 from scratch if resuming fails. Temporary transport failures and voice server
 crashes can use the rest of the call's three-attempt recovery limit, with
-increasing delays. Rate limits and terminal close codes end recovery on
-that server assignment. Leaving or moving the call interrupts recovery.
-A connection that stays up for a minute resets the retry limit.
+increasing delays. On Windows this includes Winsock error 11001 when looking
+up the voice server during recovery. Rate limits and terminal close codes end
+recovery on that server assignment. Leaving or moving the call interrupts
+recovery. A connection that stays up for a minute resets the retry limit.
+On Windows, a full UDP send queue (Winsock error 10055) drops that packet
+during an established call. The call keeps sending subsequent packets.
 
 ### Playing what others say
 
@@ -517,8 +520,8 @@ stops ringing them.
 
 A call ringing this account shows a card at the top of the window with the
 DM's picture, Decline and Accept, and Yapfast rings: a rising arpeggio
-synthesized in `ring.rs` and played through `audio_io.rs` on the call's speakers
-until the call is answered, declined or stops ringing. While Yapfast isn't in
+in the sound set chosen (`ring.rs`), played through `audio_io.rs` on the call's
+speakers until the call is answered, declined or stops ringing. While Yapfast isn't in
 front a desktop notification says who is calling. On Do Not Disturb the card
 shows without the ring or the notification. Accepting joins, leaving any
 other call without asking, since answering already chose, and leaves what's
@@ -558,9 +561,9 @@ shorter wait.
 The soundboard button, before the camera in the dock and among the call's
 controls, opens Discord's sounds: the account's favourites first, then the
 call's server's, then with Nitro the account's other servers', then
-Discord's own, each with its emoji. A click plays one for everyone in the
-call. Hovering over one offers hearing it first, here only, and a star that
-adds it to the favourites or takes it out; a favourite's star stays lit. In
+Discord's own, each with its emoji. Clicking the name or emoji plays the
+sound for everyone in the call. The separate speaker button previews it
+locally. The star toggles the favourite and stays lit for a favourite. In
 a server's voice channel that takes Speak and Use Soundboard, as Discord's
 client checks, and other servers' sounds take Use External Sounds too; a DM
 call always has the soundboard. While deafened or muted by the server, it
@@ -588,8 +591,10 @@ the gateway's op 31, REQUEST_SOUNDBOARD_SOUNDS, which SOUNDBOARD_SOUNDS
 answers; Discord's client asks for them then too. With Nitro it asks for
 every server's, as Discord's client does; without, only the call's server's,
 since no other's can be played. GUILD_SOUNDBOARD_SOUND_CREATE, _UPDATE and
-_DELETE, and GUILD_SOUNDBOARD_SOUNDS_UPDATE, keep the list current. The list
-lives in the call and goes with it.
+_DELETE, and GUILD_SOUNDBOARD_SOUNDS_UPDATE, keep the list current. When a
+sound omits its server ID, Yapfast takes it from the list so it can send
+`source_guild_id` when playing the sound in another server. The list lives
+in the call and goes with it.
 
 The favourites are Discord's, kept for every client of the account in the
 second settings, `FrecencyUserSettings`, as `favorite_soundboard_sounds`
@@ -732,6 +737,37 @@ mix of the input it lines up with, a block earlier. Below 20 dB, typing that
 DeepFilterNet left got past the gate's level after gain control, so there's no
 lighter step.
 
+A quiet microphone is lifted for DeepFilterNet (`Lift` in `noise.rs`). The
+network goes by the level itself, not only by how far speech is above the
+noise: it does best with speech between -32 and -26 dBFS, takes the first
+words after a pause for noise when they're quieter, and from about -46 dBFS
+loses much of the speech. So the microphone goes into the network louder and
+what comes out is turned down as much, sample by sample, to the level the
+microphone had: gain control, the gate and the levels above get what they got
+before. The lift puts the loudest tenth of the last 5 s of blocks
+DeepFilterNet took for speech at -20 dBFS, where speech at -26 dBFS has them
+whatever the noise, by up to 24 dB. A microphone that asks for less than 3 dB
+stays as it is, to the bit, and none is turned down: louder speech loses a
+little in the network, 2 dB over typing from -14 dBFS up. The lift moves
+10 dB a second, which costs nothing: swinging between 0 and 14 dB at
+48 dB a second scored as a steady lift halfway. It waits for a second of
+speech before it leaves where it started, and a call starts from the lift
+the last one in the same run ended with (`noise::lift`, which
+`noise::set_lift` sets), so only a run's first call learns it: in its first
+3-5 s with speech at -34 to -40 dBFS, and in 15-45 s at -46 dBFS, where
+DeepFilterNet takes few blocks for speech. From -50 dBFS over typing it takes
+none, and such a microphone needs the boost below. A lift that no longer
+fits, as after another microphone is chosen, is left after a second of
+speech and gone in 3-6 s: starting from 24 dB with speech at -26 dBFS, the
+comparison's mixes scored as from none (typing 2.79 against 2.80 PESQ-WB),
+and with speech at -20 dBFS the gate opened once on typing in a pause
+meanwhile, in three of the six. With speech at -40 dBFS,
+the first words after 3 s or more of noise came through 662 ms late on
+average over 384 mixes, and 44 ms late lifted. Through the whole microphone,
+starting from the lift an earlier call left, five of the comparison's six
+mixes 20 dB quieter went from 84-90% of the speech sent to 99-100%, as at
+their own level. The network takes no longer for it. RNNoise isn't lifted.
+
 The voice gate opens on three blocks in a row that the suppressor takes for
 speech and that are louder than the input sensitivity, -60 dBFS unless changed,
 or that are 18 dB louder still. While open, each such block holds it another
@@ -813,7 +849,9 @@ To hear the processing, run a recording through it: raw mono 16-bit 48 kHz in
 `cargo test -p yapfast-core processes_a_recording -- --ignored --nocapture`.
 `YAPFAST_SUPPRESSOR=rnnoise` or `off` chooses the suppressor,
 `YAPFAST_NOISE_LIMIT` limits it in dB, `YAPFAST_DEREVERB=on` takes the room's echo
-out and `YAPFAST_LEVELING=off` turns leveling off. `YAPFAST_AUDIO_FAR`, in the same
+out and `YAPFAST_LEVELING=off` turns leveling off. `YAPFAST_NOISE_LIFT=off`
+leaves a quiet microphone as it is, and a number is the lift in dB it starts
+from, as a call after another does. `YAPFAST_AUDIO_FAR`, in the same
 format and as long, is what the speakers played, for echo cancellation;
 `YAPFAST_AUDIO_ECHOED` then gets the microphone with only echo cancelled.
 
@@ -879,9 +917,16 @@ unmuted in a call plays short activation and deactivation sounds
 (`Sound::PttActivate` and `Sound::PttDeactivate`), which Settings → Sounds
 can adjust, mute or replace like the other call sounds. As Discord's
 `ptt_start` and `ptt_stop`, they follow the key, not the microphone: the
-release sound plays as the key comes up, before the release delay ends. The
-window plays them (`call::push_to_talk`), listening to the core's changes
-only during a push-to-talk call.
+release sound plays as the key comes up, before the release delay ends.
+Push to Mute plays the same two in voice activity, the other way around, as
+Discord's client does. The window plays them (`call::talk_key`), taking each
+press and release from `push_to_talk::keys` during a call, so a quick tap still
+makes both sounds.
+
+Discord's `EMBEDDED_ACTIVITY_UPDATE_V2` gives who takes part in an Activity, by
+instance. The tracker keeps the instances going on, so only a new one is told as
+`Live::ActivityStarted`, which sounds in the call it's in
+(`Sound::ActivityStart`).
 
 `crates/yapfast-core/src/push_to_talk.rs` keeps the mode, whether push to talk
 or push to mute is held, and the delay in atomics. The microphone reads them
